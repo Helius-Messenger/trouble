@@ -10,7 +10,7 @@ use bt_hci::param::AdvHandle;
 use bt_hci::param::{AddrKind, BdAddr, ConnHandle, DisconnectReason, LeConnRole, Status};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_sync::waitqueue::WakerRegistration;
+use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 #[cfg(feature = "security")]
 use embassy_time::TimeoutError;
 
@@ -116,6 +116,12 @@ pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     #[cfg(feature = "per-connection-address")]
     adv_handles: &'d RefCell<[AdvHandleState]>,
     outbound: Channel<NoopRawMutex, (ConnHandle, Pdu<P::Packet>), { config::L2CAP_TX_QUEUE_SIZE }>,
+    /// Senders parked on a FULL `outbound`. The channel keeps ONE sender waker
+    /// and `register` wakes the one it evicts, so two connections' tasks both
+    /// blocked in `send()` woke each other forever — a busy loop that starved
+    /// the controller (HW: nRF link loss with a 2nd central). Every parked
+    /// sender is kept here and woken when the TX loop takes a PDU.
+    outbound_waiters: RefCell<MultiWakerRegistration<4>>,
     /// SMP's own TX lane, drained ahead of [`Self::outbound`]. The security
     /// manager runs synchronously and can only `try_send`, while GATT
     /// notifications `send().await` into `outbound` and keep it full through a
@@ -160,6 +166,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             #[cfg(feature = "per-connection-address")]
             adv_handles,
             outbound: Channel::new(),
+            outbound_waiters: RefCell::new(MultiWakerRegistration::new()),
             #[cfg(feature = "security")]
             smp_outbound: Channel::new(),
             #[cfg(feature = "security")]
@@ -771,7 +778,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) async fn send(&self, index: u8, pdu: Pdu<P::Packet>) {
         let handle = self.connection(index).handle;
-        self.outbound.send((handle, pdu)).await
+        let mut item = Some((handle, pdu));
+        poll_fn(|cx| match self.outbound.try_send(item.take().unwrap()) {
+            Ok(()) => Poll::Ready(()),
+            Err(embassy_sync::channel::TrySendError::Full(i)) => {
+                item = Some(i);
+                self.outbound_waiters.borrow_mut().register(cx.waker());
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     pub(crate) fn try_send(&self, index: u8, pdu: Pdu<P::Packet>) -> Result<(), Error> {
@@ -799,11 +815,19 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 return smp;
             }
             match embassy_futures::select::select(self.smp_outbound.receive(), self.outbound.receive()).await {
-                embassy_futures::select::Either::First(x) | embassy_futures::select::Either::Second(x) => x,
+                embassy_futures::select::Either::First(x) => x,
+                embassy_futures::select::Either::Second(x) => {
+                    self.outbound_waiters.borrow_mut().wake();
+                    x
+                }
             }
         }
         #[cfg(not(feature = "security"))]
-        self.outbound.receive().await
+        {
+            let x = self.outbound.receive().await;
+            self.outbound_waiters.borrow_mut().wake();
+            x
+        }
     }
 
     pub(crate) fn get_att_mtu_handle(&self, conn: ConnHandle) -> u16 {
