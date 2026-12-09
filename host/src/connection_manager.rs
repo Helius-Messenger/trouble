@@ -105,6 +105,12 @@ struct State {
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     default_link_credits: usize,
+    /// Controller-to-host flow control is on: every ACL packet the controller
+    /// delivers is a credit the host owes back.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_flow: bool,
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_credit_waker: WakerRegistration,
 }
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
@@ -161,6 +167,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 default_link_credits: 0,
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_flow: false,
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_credit_waker: WakerRegistration::new(),
             }),
             connections,
             #[cfg(feature = "per-connection-address")]
@@ -504,11 +514,64 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn received(&self, h: ConnHandle) -> Result<(), Error> {
+        #[cfg(feature = "controller-host-flow-control")]
+        let rx_flow = self.state.borrow().rx_flow;
         self.with_connected_handle(h, |storage| {
             #[cfg(feature = "connection-metrics")]
             storage.metrics.received(1);
+            #[cfg(feature = "controller-host-flow-control")]
+            if rx_flow {
+                storage.rx_owed = storage.rx_owed.saturating_add(1);
+            }
             Ok(())
-        })
+        })?;
+        #[cfg(feature = "controller-host-flow-control")]
+        if rx_flow {
+            self.state.borrow_mut().rx_credit_waker.wake();
+        }
+        Ok(())
+    }
+
+    /// Turn on the accounting for controller-to-host flow control.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn set_rx_flow(&self, on: bool) {
+        self.state.borrow_mut().rx_flow = on;
+    }
+
+    /// Credits to hand back to the controller with Host Number Of Completed
+    /// Packets, as `(connection, count)`.
+    ///
+    /// Every inbound packet still alive in the pool keeps one delivered ACL
+    /// packet un-acknowledged; everything above that is returned. The
+    /// controller therefore never has more credit than the pool has room for,
+    /// and holds further data (the link layer stalls the peer, nothing is
+    /// lost) while the application is slow to consume.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn poll_rx_credits(&self, cx: &mut Context<'_>) -> Poll<(ConnHandle, u16)> {
+        let Some(alive) = P::rx_alive() else {
+            return Poll::Pending;
+        };
+        let mut state = self.state.borrow_mut();
+        let mut connections = self.connections.borrow_mut();
+        let connected = || ConnectionState::Connected;
+        let owed: usize = connections
+            .iter()
+            .filter(|s| s.state == connected())
+            .map(|s| s.rx_owed as usize)
+            .sum();
+        if owed > alive {
+            if let Some(s) = connections
+                .iter_mut()
+                .find(|s| s.state == connected() && s.rx_owed > 0)
+            {
+                let n = (s.rx_owed as usize).min(owed - alive) as u16;
+                s.rx_owed -= n;
+                return Poll::Ready((s.handle, n));
+            }
+        }
+        state.rx_credit_waker.register(cx.waker());
+        P::register_rx_waker(cx.waker());
+        Poll::Pending
     }
 
     pub(crate) fn is_handle_connected(&self, h: ConnHandle) -> bool {
@@ -581,6 +644,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 }
                 storage.state = ConnectionState::Connecting;
                 storage.link_credits = default_credits;
+                #[cfg(feature = "controller-host-flow-control")]
+                {
+                    storage.rx_owed = 0;
+                }
                 storage.acl_send_locked = false;
                 storage.att_mtu = None;
                 storage.handle = handle;
@@ -1437,6 +1504,10 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "legacy-pairing")]
     pub encryption_key_len: u8,
     pub l2cap_listening: bool,
+    /// ACL packets received on this link and not yet acknowledged to the
+    /// controller (controller-to-host flow control).
+    #[cfg(feature = "controller-host-flow-control")]
+    pub rx_owed: u16,
     pub events: EventChannel,
     pub reassembly: PacketReassembly<P>,
     #[cfg(feature = "gatt")]
@@ -1559,6 +1630,8 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "legacy-pairing")]
             encryption_key_len: 0,
             l2cap_listening: false,
+            #[cfg(feature = "controller-host-flow-control")]
+            rx_owed: 0,
             events: EventChannel::new(),
             #[cfg(feature = "gatt")]
             gatt: GattChannel::new(),
@@ -1586,6 +1659,11 @@ impl<P> ConnectionStorage<P> {
 
     pub(crate) fn disconnect(&mut self, reason: Status) {
         self.state = ConnectionState::Disconnected;
+        // The controller takes back a dead link's credits by itself.
+        #[cfg(feature = "controller-host-flow-control")]
+        {
+            self.rx_owed = 0;
+        }
         self.reassembly.clear();
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
@@ -1817,6 +1895,47 @@ pub(crate) mod tests {
         // The next offset would be 0x10000: it does not match, and it must not overflow.
         assert!(state.queue(1, u16::MAX, &[2]).is_err());
         assert!(state.queue(1, 0, &[2]).is_err());
+    }
+
+    #[cfg(feature = "controller-host-flow-control")]
+    #[test]
+    fn rx_credits_follow_live_inbound_packets() {
+        use crate::Packet as _;
+        let mgr = setup();
+        let h = ConnHandle::new(9);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(_conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+
+        // Flow control off: nothing is owed.
+        unwrap!(mgr.received(h));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        mgr.set_rx_flow(true);
+        // Three ACL packets arrive; one PDU (two fragments) is still queued.
+        let mut held = DefaultPacketPool::allocate().unwrap();
+        held.mark_rx();
+        for _ in 0..3 {
+            unwrap!(mgr.received(h));
+        }
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 2)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        // The application consumes it: the last credit goes back.
+        drop(held);
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // A dead link's credits are the controller's to reclaim.
+        unwrap!(mgr.received(h));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
     }
 
     #[test]

@@ -767,6 +767,14 @@ where
         true
     }
 
+    /// A pool packet for inbound ACL data, counted by the pool so that
+    /// controller-to-host flow control knows when it is free again.
+    fn allocate_rx() -> Option<P::Packet> {
+        let mut packet = P::allocate()?;
+        crate::Packet::mark_rx(&mut packet);
+        Some(packet)
+    }
+
     pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
@@ -820,7 +828,7 @@ where
                                     let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
-                                    let Some(packet) = P::allocate() else {
+                                    let Some(packet) = Self::allocate_rx() else {
                                         warn!("[host] no memory for packets on channel {}", header.channel);
                                         return Err(Error::OutOfMemory);
                                     };
@@ -845,7 +853,7 @@ where
                         self.state.channels.check_pdu_len(header.channel, header.length)?;
                     }
 
-                    let Some(packet) = P::allocate() else {
+                    let Some(packet) = Self::allocate_rx() else {
                         warn!("[host] no memory for packets on channel {}", header.channel);
                         return Err(Error::OutOfMemory);
                     };
@@ -879,7 +887,7 @@ where
                                     let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
-                                    let Some(packet) = P::allocate() else {
+                                    let Some(packet) = Self::allocate_rx() else {
                                         warn!("[host] no memory for packets on channel {}", header.channel);
                                         return Err(Error::OutOfMemory);
                                     };
@@ -905,7 +913,7 @@ where
                             self.state.channels.check_pdu_len(header.channel, header.length)?;
                         }
 
-                        let Some(packet) = P::allocate() else {
+                        let Some(packet) = Self::allocate_rx() else {
                             warn!("[host] no memory for packets on channel {}", header.channel);
                             return Err(Error::OutOfMemory);
                         };
@@ -1915,6 +1923,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             .connections
             .set_link_credits(ret.total_num_le_acl_data_packets as usize);
 
+        #[cfg(not(feature = "controller-host-flow-control"))]
         {
             const ACL_LEN: u16 = 255;
             const ACL_N: u16 = 1;
@@ -1927,15 +1936,36 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             }
         }
 
-        /*
-                #[cfg(feature = "controller-host-flow-control")]
-                {
-                    info!("[host] enabling flow control");
-                    SetControllerToHostFlowControl::new(ControllerToHostFlowControl::AclOnSyncOff)
-                        .exec(&host.controller)
-                        .await?;
-                }
-        */
+        // Controller-to-host flow control: tell the controller how many inbound
+        // ACL packets the host can hold (half the pool, the rest stays for TX)
+        // and make it wait for Host Number Of Completed Packets. Left off when
+        // the pool cannot count inbound packets or the controller refuses.
+        #[cfg(feature = "controller-host-flow-control")]
+        if P::rx_alive().is_some() {
+            const ACL_LEN: u16 = 255;
+            let acl_n = (P::capacity() / 2).max(1) as u16;
+            let sized = HostBufferSize::new(ACL_LEN, 0, acl_n, 0)
+                .exec(host.controller)
+                .await
+                .is_ok();
+            let on = sized
+                && SetControllerToHostFlowControl::new(bt_hci::param::ControllerToHostFlowControl::AclOnSyncOff)
+                    .exec(host.controller)
+                    .await
+                    .is_ok();
+            host.state.connections.set_rx_flow(on);
+            if on {
+                info!(
+                    "[host] controller-to-host flow control on ({} packets of size {})",
+                    acl_n, ACL_LEN
+                );
+            } else {
+                warn!(
+                    "[host] controller-to-host flow control refused (buffer size ok = {}), left off",
+                    sized
+                );
+            }
+        }
 
         // Mark the host as initialized only after the privacy setup below. The start-up resolving
         // list sync does not check that advertising, scanning and connecting are idle. This is safe
@@ -1982,7 +2012,12 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         info!("[host] initialized");
 
         loop {
-            match select5(
+            #[cfg(feature = "controller-host-flow-control")]
+            let rx_credits = poll_fn(|cx| host.state.connections.poll_rx_credits(cx));
+            #[cfg(not(feature = "controller-host-flow-control"))]
+            let rx_credits = core::future::pending::<(ConnHandle, u16)>();
+            let event = match embassy_futures::select::select(
+                select5(
                 poll_fn(|cx| host.state.connections.poll_disconnecting(Some(cx))),
                 poll_fn(|cx| host.state.channels.poll_disconnecting(Some(cx))),
                 poll_fn(|cx| host.poll_cancelled(cx)),
@@ -2002,9 +2037,27 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 {
                     core::future::pending::<()>()
                 },
+                ),
+                rx_credits,
             )
             .await
             {
+                embassy_futures::select::Either::First(event) => event,
+                embassy_futures::select::Either::Second((handle, n)) => {
+                    // No Command Complete follows on success; the controller
+                    // adapter has to complete the command itself.
+                    let done = [bt_hci::param::ConnHandleCompletedPackets::new(handle, n)];
+                    if HostNumberOfCompletedPackets::new(&done)
+                        .exec(host.controller)
+                        .await
+                        .is_err()
+                    {
+                        warn!("[host] returning {} rx credit(s) failed", n);
+                    }
+                    continue;
+                }
+            };
+            match event {
                 Either5::First(request) => {
                     trace!("[host] poll disconnecting links");
                     let force = match host

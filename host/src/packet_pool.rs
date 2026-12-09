@@ -9,6 +9,8 @@ use crate::{config, Packet, PacketPool};
 struct PacketBuf<const MTU: usize> {
     buf: [u8; MTU],
     allocated: bool,
+    /// Holds inbound ACL data (controller-to-host flow control accounting).
+    rx: bool,
 }
 
 impl<const MTU: usize> PacketBuf<MTU> {
@@ -18,18 +20,23 @@ impl<const MTU: usize> PacketBuf<MTU> {
         Self {
             buf: [0; MTU],
             allocated: false,
+            rx: false,
         }
     }
 }
 
 struct State<const MTU: usize, const N: usize> {
     packets: [PacketBuf<MTU>; N],
+    rx_alive: usize,
+    rx_waker: embassy_sync::waitqueue::WakerRegistration,
 }
 
 impl<const MTU: usize, const N: usize> State<MTU, N> {
     pub(crate) const fn new() -> Self {
         Self {
             packets: [PacketBuf::NEW; N],
+            rx_alive: 0,
+            rx_waker: embassy_sync::waitqueue::WakerRegistration::new(),
         }
     }
 
@@ -50,7 +57,21 @@ impl<const MTU: usize, const N: usize> State<MTU, N> {
 
     fn free(&mut self, p_ref: &PacketRef<MTU>) {
         // info!("[{}] free {}", id.0, p_ref.idx);
-        self.packets[p_ref.idx].allocated = false;
+        let packet = &mut self.packets[p_ref.idx];
+        packet.allocated = false;
+        if packet.rx {
+            packet.rx = false;
+            self.rx_alive -= 1;
+            self.rx_waker.wake();
+        }
+    }
+
+    fn mark_rx(&mut self, p_ref: &PacketRef<MTU>) {
+        let packet = &mut self.packets[p_ref.idx];
+        if !packet.rx {
+            packet.rx = true;
+            self.rx_alive += 1;
+        }
     }
 
     fn available(&mut self) -> usize {
@@ -133,6 +154,14 @@ impl PacketPool for DefaultPacketPool {
             pool: &DEFAULT_POOL,
         })
     }
+
+    fn rx_alive() -> Option<usize> {
+        Some(DEFAULT_POOL.state.lock(|s| s.borrow().rx_alive))
+    }
+
+    fn register_rx_waker(waker: &core::task::Waker) {
+        DEFAULT_POOL.state.lock(|s| s.borrow_mut().rx_waker.register(waker));
+    }
 }
 
 /// Type representing the packet from the default packet pool.
@@ -141,7 +170,11 @@ pub struct DefaultPacket {
     pool: &'static DefaultPacketPool,
 }
 
-impl Packet for DefaultPacket {}
+impl Packet for DefaultPacket {
+    fn mark_rx(&mut self) {
+        self.pool.state.lock(|s| s.borrow_mut().mark_rx(&self.p_ref));
+    }
+}
 impl AsRef<[u8]> for DefaultPacket {
     fn as_ref(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.p_ref.buf, config::DEFAULT_PACKET_POOL_MTU) }

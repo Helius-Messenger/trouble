@@ -645,7 +645,11 @@ impl<
 
 /// A Packet is a byte buffer for packet data.
 /// Similar to a `Vec<u8>` it has a length and a capacity.
-pub trait Packet: Sized + AsRef<[u8]> + AsMut<[u8]> {}
+pub trait Packet: Sized + AsRef<[u8]> + AsMut<[u8]> {
+    /// Mark this packet as holding inbound ACL data, so its pool can count it
+    /// (see [`PacketPool::rx_alive`]). No-op for pools that do not count.
+    fn mark_rx(&mut self) {}
+}
 
 /// A Packet Pool that can allocate packets of the desired size.
 ///
@@ -668,6 +672,18 @@ pub trait PacketPool: 'static {
 
     /// Capacity of this pool in the number of packets.
     fn capacity() -> usize;
+
+    /// Number of packets marked with [`Packet::mark_rx`] that are still alive.
+    ///
+    /// `None` (the default) means the pool does not count them, which keeps
+    /// controller-to-host flow control off: the host could not tell when an
+    /// inbound buffer is free again.
+    fn rx_alive() -> Option<usize> {
+        None
+    }
+
+    /// Wake `waker` when an inbound packet is freed.
+    fn register_rx_waker(_waker: &core::task::Waker) {}
 }
 
 /// HostResources holds the resources used by the host.
