@@ -379,6 +379,7 @@ impl Inner {
             handle,
             peer_identity,
         } = *cmd;
+#[cfg(feature = "central")]
         if self.is_idle() && command == Command::SecurityRequest {
             self.pairing_sm = Some(Pairing::new_central(
                 self.connection_local_address(storage)?,
@@ -626,13 +627,18 @@ impl Inner {
                 user_initiated,
             )?);
         } else {
-            self.pairing_sm = Some(Pairing::initiate_central(
-                local_address,
-                peer_address,
-                &mut ops,
-                local_io,
-                user_initiated,
-            )?);
+            #[cfg(feature = "central")]
+            {
+                self.pairing_sm = Some(Pairing::initiate_central(
+                    local_address,
+                    peer_address,
+                    &mut ops,
+                    local_io,
+                    user_initiated,
+                )?);
+            }
+            #[cfg(not(feature = "central"))]
+            return Err(Error::InvalidState);
         }
         Ok(())
     }

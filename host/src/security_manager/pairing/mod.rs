@@ -46,6 +46,7 @@ impl PairingData {
     }
 }
 
+#[cfg(feature = "central")]
 pub mod central;
 #[cfg(feature = "legacy-pairing")]
 pub mod legacy_central;
@@ -96,6 +97,7 @@ pub trait PairingOps<P: PacketPool> {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum State {
+    #[cfg(feature = "central")]
     Central(central::Pairing),
     Peripheral(peripheral::Pairing),
     #[cfg(feature = "legacy-pairing")]
@@ -114,6 +116,7 @@ pub struct Pairing {
 impl Pairing {
     pub(crate) fn is_central(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(_) => true,
             #[cfg(feature = "legacy-pairing")]
             State::LegacyCentral(_) => true,
@@ -133,6 +136,7 @@ impl Pairing {
 
     pub(crate) fn result(&self) -> Option<Result<(), Error>> {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.result(),
             State::Peripheral(p) => p.result(),
             #[cfg(feature = "legacy-pairing")]
@@ -165,6 +169,7 @@ impl Pairing {
         ops: &mut OPS,
     ) -> Result<(), Error> {
         match &mut self.state {
+            #[cfg(feature = "central")]
             State::Central(central) => central.handle_input(input, &mut self.pairing_data, ops),
             State::Peripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
             #[cfg(feature = "legacy-pairing")]
@@ -176,6 +181,7 @@ impl Pairing {
 
     pub(crate) fn security_level(&self) -> SecurityLevel {
         let is_encrypted = match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_encrypted(),
             State::Peripheral(p) => p.is_encrypted(),
             #[cfg(feature = "legacy-pairing")]
@@ -198,6 +204,7 @@ impl Pairing {
         self.pairing_data.bond_information.as_ref()
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn new_central(local_address: Address, peer_address: Address, local_io: IoCapabilities) -> Pairing {
         Pairing {
             pairing_data: PairingData::new(
@@ -210,6 +217,7 @@ impl Pairing {
         }
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn initiate_central<P: PacketPool, OPS: PairingOps<P>>(
         local_address: Address,
         peer_address: Address,
@@ -315,6 +323,7 @@ impl Pairing {
 
     pub(crate) fn is_waiting_bonded_encryption(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_waiting_bonded_encryption(),
             _ => false,
         }
@@ -338,6 +347,7 @@ impl Pairing {
 
     pub(crate) fn mark_timeout(&mut self) {
         match &mut self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.mark_timeout(),
             State::Peripheral(p) => p.mark_timeout(),
             #[cfg(feature = "legacy-pairing")]
