@@ -2053,6 +2053,13 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                         .is_err()
                     {
                         warn!("[host] returning {} rx credit(s) failed", n);
+                    } else {
+                        // Proof on a board log that credits flow (boot lines can be lost).
+                        static RETURNED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        let before = RETURNED.fetch_add(n as u32, core::sync::atomic::Ordering::Relaxed);
+                        if before == 0 || (before >> 8) != ((before + n as u32) >> 8) {
+                            info!("[host] rx credits returned so far: {}", before + n as u32);
+                        }
                     }
                     continue;
                 }
