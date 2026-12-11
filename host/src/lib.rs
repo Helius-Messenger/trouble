@@ -48,6 +48,7 @@ mod codec;
 mod command;
 pub mod config;
 mod connection_manager;
+pub mod diag;
 mod cursor;
 #[cfg(feature = "iso")]
 pub mod iso;

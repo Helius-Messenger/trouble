@@ -1697,6 +1697,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 None
                             }
                             .unwrap_or(Status::UNSPECIFIED);
+                            host.state.connections.diag_links(crate::diag::ev::LINK_AT_DISCONNECT);
                             let _ = host.state.connections.disconnected(handle, reason);
                             let _ = host.state.channels.disconnected(handle);
                             let mut m = host.state.metrics.borrow_mut();
@@ -2221,6 +2222,14 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
         let params = host.state.initialized.get().await;
         loop {
             let (conn, pdu) = host.state.connections.outbound().await;
+            let diag_t0 = embassy_time::Instant::now();
+            let diag_op = pdu.as_ref().get(4).copied().unwrap_or(0);
+            let _diag = OnDrop::new(|| {
+                let ms = diag_t0.elapsed().as_millis() as u32;
+                if ms >= 300 || diag_op == 0x03 {
+                    crate::diag::emit(crate::diag::ev::TX_DONE, diag_op as u16, ms);
+                }
+            });
             match host.l2cap_pdu(conn).await {
                 Ok(mut sender) => match sender.send(pdu.as_ref()).await {
                     Ok(()) => {}

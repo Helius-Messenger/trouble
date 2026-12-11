@@ -763,6 +763,20 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         Poll::Pending
     }
 
+    /// Flight-recorder snapshot of every live link (see [`crate::diag`]).
+    pub(crate) fn diag_links(&self, kind: u8) {
+        let q = self.outbound.len().min(255) as u32;
+        for storage in self.connections.borrow().iter() {
+            if storage.state != ConnectionState::Disconnected {
+                #[cfg(feature = "controller-host-flow-control")]
+                let rx = (storage.rx_owed as u32).min(255) << 16 | (P::rx_alive().unwrap_or(255) as u32).min(255) << 24;
+                #[cfg(not(feature = "controller-host-flow-control"))]
+                let rx = 0;
+                crate::diag::emit(kind, storage.handle.raw(), (storage.link_credits as u32).min(255) | q << 8 | rx);
+            }
+        }
+    }
+
     pub(crate) fn log_status(&self, verbose: bool) {
         for (idx, storage) in self.connections.borrow().iter().enumerate() {
             if verbose || storage.state != ConnectionState::Disconnected {
@@ -808,6 +822,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 _ => {}
             }
         }
+        crate::diag::emit(crate::diag::ev::NOCP_UNKNOWN, handle.raw(), packets as u32);
         Err(Error::NotFound)
     }
 
@@ -846,9 +861,19 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) async fn send(&self, index: u8, pdu: Pdu<P::Packet>) {
         let handle = self.connection(index).handle;
         let mut item = Some((handle, pdu));
+        let mut waited = false;
         poll_fn(|cx| match self.outbound.try_send(item.take().unwrap()) {
-            Ok(()) => Poll::Ready(()),
+            Ok(()) => {
+                if waited {
+                    crate::diag::emit(crate::diag::ev::OUTBOUND_RESUMED, handle.raw(), 0);
+                }
+                Poll::Ready(())
+            }
             Err(embassy_sync::channel::TrySendError::Full(i)) => {
+                if !waited {
+                    waited = true;
+                    crate::diag::emit(crate::diag::ev::OUTBOUND_FULL, handle.raw(), self.outbound.len() as u32);
+                }
                 item = Some(i);
                 self.outbound_waiters.borrow_mut().register(cx.waker());
                 Poll::Pending
@@ -938,6 +963,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
         let handle = self.handle(index);
         let mtu = self.exchange_att_mtu(handle, mtu);
+        self.diag_links(crate::diag::ev::LINK_AT_MTU_REPLY);
 
         let rsp = att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }));
         let l2cap = L2capHeader {
@@ -953,6 +979,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
         debug!("[link] agreed att MTU of {} for connection {:?}", mtu, handle);
         self.send(index, Pdu::new(packet, len)).await;
+        crate::diag::emit(crate::diag::ev::MTU_REPLY_QUEUED, handle.raw(), mtu as u32);
         Ok(())
     }
 
