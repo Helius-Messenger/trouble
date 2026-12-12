@@ -111,6 +111,24 @@ struct State {
     rx_flow: bool,
     #[cfg(feature = "controller-host-flow-control")]
     rx_credit_waker: WakerRegistration,
+    /// Credits for packets that no live connection accounts for (the link was
+    /// already closing when they arrived, or its slot was reused). The
+    /// controller keeps counting them until they are handed back.
+    // One entry: the count is what the controller needs; a second dead handle
+    // in the same instant is folded into the first.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_orphan: Option<(ConnHandle, u16)>,
+}
+
+#[cfg(feature = "controller-host-flow-control")]
+impl State {
+    fn orphan(&mut self, h: ConnHandle, n: u16) {
+        if n > 0 {
+            let (h, have) = self.rx_orphan.unwrap_or((h, 0));
+            self.rx_orphan = Some((h, have.saturating_add(n)));
+            self.rx_credit_waker.wake();
+        }
+    }
 }
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
@@ -171,6 +189,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 rx_flow: false,
                 #[cfg(feature = "controller-host-flow-control")]
                 rx_credit_waker: WakerRegistration::new(),
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_orphan: None,
             }),
             connections,
             #[cfg(feature = "per-connection-address")]
@@ -516,7 +536,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) fn received(&self, h: ConnHandle) -> Result<(), Error> {
         #[cfg(feature = "controller-host-flow-control")]
         let rx_flow = self.state.borrow().rx_flow;
-        self.with_connected_handle(h, |storage| {
+        let res = self.with_connected_handle(h, |storage| {
             #[cfg(feature = "connection-metrics")]
             storage.metrics.received(1);
             #[cfg(feature = "controller-host-flow-control")]
@@ -524,12 +544,18 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.rx_owed = storage.rx_owed.saturating_add(1);
             }
             Ok(())
-        })?;
+        });
         #[cfg(feature = "controller-host-flow-control")]
         if rx_flow {
-            self.state.borrow_mut().rx_credit_waker.wake();
+            let mut state = self.state.borrow_mut();
+            // A packet for a link that is closing is dropped by the caller, but the
+            // controller delivered it and waits for its credit all the same.
+            if res.is_err() {
+                state.orphan(h, 1);
+            }
+            state.rx_credit_waker.wake();
         }
-        Ok(())
+        res
     }
 
     /// Turn on the accounting for controller-to-host flow control.
@@ -553,6 +579,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         };
         let mut state = self.state.borrow_mut();
         let mut connections = self.connections.borrow_mut();
+        // Credits of dead links go back at once: nothing will consume their packets.
+        if let Some(orphan) = state.rx_orphan.take() {
+            return Poll::Ready(orphan);
+        }
+        if let Some(s) = connections
+            .iter_mut()
+            .find(|s| s.rx_owed > 0 && !matches!(s.state, ConnectionState::Connected | ConnectionState::Connecting))
+        {
+            return Poll::Ready((s.handle, core::mem::take(&mut s.rx_owed)));
+        }
         let connected = || ConnectionState::Connected;
         let owed: usize = connections
             .iter()
@@ -595,6 +631,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
                 storage.disconnect(reason);
+                #[cfg(feature = "controller-host-flow-control")]
+                self.state.borrow_mut().rx_credit_waker.wake();
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
                 return Ok(());
@@ -646,7 +684,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.link_credits = default_credits;
                 #[cfg(feature = "controller-host-flow-control")]
                 {
-                    storage.rx_owed = 0;
+                    state.orphan(storage.handle, core::mem::take(&mut storage.rx_owed));
                 }
                 storage.acl_send_locked = false;
                 storage.att_mtu = None;
@@ -1686,11 +1724,8 @@ impl<P> ConnectionStorage<P> {
 
     pub(crate) fn disconnect(&mut self, reason: Status) {
         self.state = ConnectionState::Disconnected;
-        // The controller takes back a dead link's credits by itself.
-        #[cfg(feature = "controller-host-flow-control")]
-        {
-            self.rx_owed = 0;
-        }
+        // `rx_owed` is kept: `poll_rx_credits` hands a dead link's credits back.
+        // The ESP32-S3 controller does not take them back by itself.
         self.reassembly.clear();
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
@@ -1959,9 +1994,14 @@ pub(crate) mod tests {
         assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
         assert!(mgr.poll_rx_credits(&mut cx).is_pending());
 
-        // A dead link's credits are the controller's to reclaim.
+        // A dead link's credits still go back: the controller keeps counting them.
         unwrap!(mgr.received(h));
         unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        // So does the credit of a packet that arrives for a link already closed.
+        assert!(mgr.received(h).is_err());
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
         assert!(mgr.poll_rx_credits(&mut cx).is_pending());
     }
 
