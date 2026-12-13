@@ -2107,7 +2107,9 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                         .await
                         .is_err()
                     {
-                        warn!("[host] returning {} rx credit(s) failed", n);
+                        warn!("[host] returning {} rx credit(s) failed, will retry", n);
+                        #[cfg(feature = "controller-host-flow-control")]
+                        host.state.connections.rx_credits_failed(handle, n);
                     } else {
                         // Proof on a board log that credits flow (boot lines can be lost).
                         static RETURNED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

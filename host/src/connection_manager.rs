@@ -117,20 +117,42 @@ struct State {
     // One entry: the count is what the controller needs; a second dead handle
     // in the same instant is folded into the first.
     #[cfg(feature = "controller-host-flow-control")]
-    rx_orphan: Option<(ConnHandle, u16)>,
+    rx_orphan: RxOwed,
+    /// Credits whose return the controller refused. They go again behind the
+    /// next return, so a refusal that persists is retried at the pace of
+    /// inbound traffic instead of in a loop.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_failed: RxOwed,
     /// The TX loop, parked until a link has both a PDU and a credit.
     tx_waker: WakerRegistration,
     /// Connection slot the TX loop serves first next time (round robin).
     tx_next: usize,
 }
 
+/// Rx credits owed to the controller for handles that have no slot (any more).
+#[cfg(feature = "controller-host-flow-control")]
+type RxOwed = heapless::Vec<(ConnHandle, u16), 4>;
+
 #[cfg(feature = "controller-host-flow-control")]
 impl State {
     fn orphan(&mut self, h: ConnHandle, n: u16) {
         if n > 0 {
-            let (h, have) = self.rx_orphan.unwrap_or((h, 0));
-            self.rx_orphan = Some((h, have.saturating_add(n)));
+            Self::owe(&mut self.rx_orphan, h, n);
             self.rx_credit_waker.wake();
+        }
+    }
+
+    /// Each handle keeps its own count: the controller counts per connection.
+    fn owe(list: &mut RxOwed, h: ConnHandle, n: u16) {
+        if let Some(e) = list.iter_mut().find(|e| e.0 == h) {
+            e.1 = e.1.saturating_add(n);
+        } else if list.push((h, n)).is_err() {
+            // ponytail: a fifth handle is counted under the last one (the total
+            // stays right, as it was when there was one slot for all). Grow the
+            // list if more than four dead handles can be pending at once.
+            if let Some(e) = list.last_mut() {
+                e.1 = e.1.saturating_add(n);
+            }
         }
     }
 }
@@ -205,7 +227,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 #[cfg(feature = "controller-host-flow-control")]
                 rx_credit_waker: WakerRegistration::new(),
                 #[cfg(feature = "controller-host-flow-control")]
-                rx_orphan: None,
+                rx_orphan: RxOwed::new(),
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_failed: RxOwed::new(),
                 tx_waker: WakerRegistration::new(),
                 tx_next: 0,
             }),
@@ -639,36 +663,49 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             return Poll::Pending;
         };
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let mut connections = self.connections.borrow_mut();
+        let connected = || ConnectionState::Connected;
         // Credits of dead links go back at once: nothing will consume their packets.
-        if let Some(orphan) = state.rx_orphan.take() {
-            return Poll::Ready(orphan);
-        }
-        if let Some(s) = connections
+        let ready = if let Some(orphan) = state.rx_orphan.pop() {
+            Some(orphan)
+        } else if let Some(s) = connections
             .iter_mut()
             .find(|s| s.rx_owed > 0 && !matches!(s.state, ConnectionState::Connected | ConnectionState::Connecting))
         {
-            return Poll::Ready((s.handle, core::mem::take(&mut s.rx_owed)));
-        }
-        let connected = || ConnectionState::Connected;
-        let owed: usize = connections
-            .iter()
-            .filter(|s| s.state == connected())
-            .map(|s| s.rx_owed as usize)
-            .sum();
-        if owed > alive {
-            if let Some(s) = connections
+            Some((s.handle, core::mem::take(&mut s.rx_owed)))
+        } else {
+            let owed: usize = connections
+                .iter()
+                .filter(|s| s.state == connected())
+                .map(|s| s.rx_owed as usize)
+                .sum();
+            connections
                 .iter_mut()
-                .find(|s| s.state == connected() && s.rx_owed > 0)
-            {
-                let n = (s.rx_owed as usize).min(owed - alive) as u16;
-                s.rx_owed -= n;
-                return Poll::Ready((s.handle, n));
+                .find(|s| owed > alive && s.state == connected() && s.rx_owed > 0)
+                .map(|s| {
+                    let n = (s.rx_owed as usize).min(owed - alive) as u16;
+                    s.rx_owed -= n;
+                    (s.handle, n)
+                })
+        };
+        if let Some(ready) = ready {
+            while let Some((h, n)) = state.rx_failed.pop() {
+                State::owe(&mut state.rx_orphan, h, n);
             }
+            return Poll::Ready(ready);
         }
         state.rx_credit_waker.register(cx.waker());
         P::register_rx_waker(cx.waker());
         Poll::Pending
+    }
+
+    /// The controller refused Host Number Of Completed Packets for these
+    /// credits. They are still owed: every credit the controller does not get
+    /// back is one inbound packet less it will ever deliver.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn rx_credits_failed(&self, h: ConnHandle, n: u16) {
+        State::owe(&mut self.state.borrow_mut().rx_failed, h, n);
     }
 
     pub(crate) fn is_handle_connected(&self, h: ConnHandle) -> bool {
@@ -2169,6 +2206,22 @@ pub(crate) mod tests {
         assert!(mgr.received(h).is_err());
         assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
         assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // A return the controller refused stays owed, and goes again behind the next one.
+        mgr.rx_credits_failed(h, 1);
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        assert!(mgr.received(h).is_err());
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // Dead handles keep their own counts.
+        let (a, b) = (ConnHandle::new(8), ConnHandle::new(9));
+        let mut owed = RxOwed::new();
+        State::owe(&mut owed, a, 1);
+        State::owe(&mut owed, b, 2);
+        State::owe(&mut owed, a, 1);
+        assert_eq!(owed.as_slice(), &[(a, 2), (b, 2)]);
     }
 
     #[test]
