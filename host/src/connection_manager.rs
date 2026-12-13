@@ -279,7 +279,36 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) async fn next(&self, index: u8) -> ConnectionEvent {
-        poll_fn(|cx| self.connection(index).events.poll_receive(cx)).await
+        poll_fn(|cx| {
+            let mut storage = self.connection_mut(index);
+            // An MTU request that did not fit the event queue (see
+            // `post_att_mtu_request`). The queue was full then, so this task
+            // has been woken for it.
+            if let Some(mtu) = storage.mtu_pending.take() {
+                return Poll::Ready(ConnectionEvent::RequestAttMtu(crate::connection::AttMtuRequest::new(storage.handle, mtu)));
+            }
+            storage.events.poll_receive(cx)
+        })
+        .await
+    }
+
+    /// The peer asked to exchange the ATT MTU. Neither the request nor its
+    /// answer may be lost: a client that gets no MTU response stays at 23
+    /// bytes, or gives up on the link after its 30 s ATT timeout. So a full
+    /// event queue leaves the request in the link's own slot, and the
+    /// request's buffer is kept to carry the response, which then never
+    /// depends on the pool having a free packet.
+    pub(crate) fn post_att_mtu_request(&self, handle: ConnHandle, mtu: u16, packet: P::Packet) -> Result<(), Error> {
+        let mut storage = self.connection_by_handle_mut(handle).ok_or(Error::NotFound)?;
+        storage.mtu_reply = Some(packet);
+        if storage
+            .events
+            .try_send(ConnectionEvent::RequestAttMtu(crate::connection::AttMtuRequest::new(handle, mtu)))
+            .is_err()
+        {
+            storage.mtu_pending = Some(mtu);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "gatt")]
@@ -721,6 +750,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.events.clear();
                 storage.reassembly.clear();
                 storage.tx.clear();
+                storage.mtu_reply = None;
+                storage.mtu_pending = None;
                 #[cfg(feature = "gatt")]
                 {
                     storage.gatt.clear();
@@ -1119,6 +1150,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             return Err(Error::Disconnected);
         }
         let handle = self.handle(index);
+        // The response's buffer first: with no buffer there is no response,
+        // and the MTU must then stay what the peer still believes it is.
+        let stashed = self.connection_mut(index).mtu_reply.take();
+        let mut packet = stashed.or_else(P::allocate).ok_or(Error::OutOfMemory)?;
         let mtu = self.exchange_att_mtu(handle, mtu);
         self.diag_links(crate::diag::ev::LINK_AT_MTU_REPLY);
 
@@ -1128,7 +1163,6 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             length: 3,
         };
 
-        let mut packet = P::allocate().ok_or(Error::OutOfMemory)?;
         let mut w = WriteCursor::new(packet.as_mut());
         w.write_hci(&l2cap)?;
         w.write(rsp)?;
@@ -1695,6 +1729,10 @@ pub struct ConnectionStorage<P> {
     pub rx_owed: u16,
     pub events: EventChannel,
     pub reassembly: PacketReassembly<P>,
+    /// The buffer of the peer's ATT MTU request, kept for the response.
+    pub(crate) mtu_reply: Option<P>,
+    /// An ATT MTU request that found the event queue full.
+    pub(crate) mtu_pending: Option<u16>,
     /// PDUs waiting for the controller, oldest first (see `ConnectionManager::send`).
     pub(crate) tx: heapless::Deque<Pdu<P>, { config::L2CAP_TX_QUEUE_SIZE }>,
     #[cfg(feature = "gatt")]
@@ -1836,6 +1874,8 @@ impl<P> ConnectionStorage<P> {
             indication_cfm_waker: WakerRegistration::new(),
             reassembly: PacketReassembly::new(),
             tx: heapless::Deque::new(),
+            mtu_reply: None,
+            mtu_pending: None,
             #[cfg(feature = "security")]
             bondable: false,
             #[cfg(feature = "security")]
@@ -1851,6 +1891,8 @@ impl<P> ConnectionStorage<P> {
         // The ESP32-S3 controller does not take them back by itself.
         self.reassembly.clear();
         self.tx.clear();
+        self.mtu_reply = None;
+        self.mtu_pending = None;
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
         self.acl_send_lock_waker.wake();
@@ -2607,6 +2649,43 @@ pub(crate) mod tests {
         handle.disconnect();
 
         assert!(!mgr.is_handle_connected(ConnHandle::new(3)));
+    }
+
+    #[test]
+    fn att_mtu_request_survives_a_full_event_queue() {
+        let mgr = setup();
+        let conn = ConnHandle::new(3);
+        unwrap!(mgr.connect(
+            conn,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        let Poll::Ready(handle) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let mut queued = 0;
+        while mgr
+            .post_handle_event(conn, ConnectionEvent::PhyUpdateFailed { status: Status::UNSPECIFIED })
+            .is_ok()
+        {
+            queued += 1;
+        }
+
+        unwrap!(mgr.post_att_mtu_request(conn, 100, DefaultPacketPool::allocate().unwrap()));
+        let ConnectionEvent::RequestAttMtu(req) = block_on(handle.next()) else {
+            panic!("the MTU request was lost");
+        };
+        // The MTU changes only with the response.
+        assert_eq!(handle.att_mtu(), 23);
+        block_on(handle.accept_att_mtu(req)).unwrap();
+        assert_eq!(handle.att_mtu(), 100.min(mgr.default_att_mtu()));
+        let (_, pdu) = block_on(mgr.outbound());
+        assert_eq!(pdu.as_ref()[4], att::ATT_EXCHANGE_MTU_RSP);
+        // Nothing else was displaced.
+        for _ in 0..queued {
+            assert!(matches!(block_on(handle.next()), ConnectionEvent::PhyUpdateFailed { .. }));
+        }
     }
 
     #[test]

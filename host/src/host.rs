@@ -78,7 +78,7 @@ use crate::connection_manager::ResolvablePrivateAddrs;
 use crate::connection_manager::{AclSendLock, ConnectionManager, ConnectionStorage};
 use crate::cursor::WriteCursor;
 use crate::pdu::Pdu;
-use crate::prelude::{AttMtuRequest, ConnectionParamsRequest, RequestedConnParams};
+use crate::prelude::{ConnectionParamsRequest, RequestedConnParams};
 #[cfg(feature = "security")]
 use crate::security_manager::SecurityEventData;
 use crate::types::l2cap::{
@@ -1005,11 +1005,10 @@ where
                 // gatt to be enabled.
                 let a = att::Att::decode(pdu.as_ref());
                 if let Ok(att::Att::Client(AttClient::Request(att::AttReq::ExchangeMtu { mtu }))) = a {
-                    let req = AttMtuRequest::new(acl.handle(), mtu);
                     if let Err(e) = self
                         .state
                         .connections
-                        .post_handle_event(acl.handle(), ConnectionEvent::RequestAttMtu(req))
+                        .post_att_mtu_request(acl.handle(), mtu, pdu.into_inner())
                     {
                         warn!("[host] failed to post RequestAttMtu event: {:?}", e);
                     }
