@@ -420,7 +420,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let mut data = WriteCursor::new(buf);
 
         if start > end || start == 0 {
-            return Self::error_response(data, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(data, att::ATT_READ_BY_GROUP_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         let (mut header, mut body) = data.split(2)?;
@@ -570,7 +570,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let attr_type = Uuid::new_short(attr_type);
 
         if start > end || start == 0 {
-            return Self::error_response(w, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(w, att::ATT_FIND_BY_TYPE_VALUE_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         w.write(att::ATT_FIND_BY_TYPE_VALUE_RSP)?;
@@ -606,7 +606,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let mut w = WriteCursor::new(buf);
 
         if start > end || start == 0 {
-            return Self::error_response(w, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(w, att::ATT_FIND_INFORMATION_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         let (mut header, mut body) = w.split(2)?;
