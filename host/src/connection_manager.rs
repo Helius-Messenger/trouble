@@ -149,7 +149,11 @@ pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     /// starved the controller (HW: nRF link loss with a 2nd central). Every
     /// parked sender is kept here and woken when the TX loop takes a PDU or a
     /// link goes away.
-    outbound_waiters: RefCell<MultiWakerRegistration<4>>,
+    // ponytail: a fixed 8 tasks. A full list wakes everyone and starts over,
+    // which with more parked TASKS than slots is the same storm again; the
+    // app parks at most one task per connection plus a couple of notifiers.
+    // Size it from the connection count if that stops being true.
+    outbound_waiters: RefCell<MultiWakerRegistration<8>>,
     /// SMP's own TX lane, drained ahead of the per-connection queues. The security
     /// manager runs synchronously and can only `try_send`, while GATT
     /// notifications `send().await` into `outbound` and keep it full through a
