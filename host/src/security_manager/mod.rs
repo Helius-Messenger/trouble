@@ -539,7 +539,7 @@ impl Inner {
         // is over: a later encryption change or key refresh on the link is the
         // bond's business. Fed to the SM it hit the FSM catch-all and sent SMP
         // Pairing Failed to a bonded central over an encrypted link.
-        let res: Result<(), Error> = if let Some(sm) =
+        let sm_res = if let Some(sm) =
             Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).filter(|sm| sm.result().is_none())
         {
             let mut ops = PairingOpsImpl {
@@ -567,7 +567,14 @@ impl Inner {
                 self.finished_waker.wake();
                 events.timer_changed();
             }
-            res
+            Some(res)
+        } else {
+            None
+        };
+        // No pairing in progress, or the pairing refused the event (the caller
+        // drops that SM): the link's security is whatever its bond gives it.
+        let res = if let Some(Ok(())) = sm_res {
+            Ok(())
         } else {
             match bonds
                 .iter()
@@ -591,7 +598,7 @@ impl Inner {
                     storage.security_level = SecurityLevel::NoEncryption;
                 }
             }
-            Ok(())
+            sm_res.unwrap_or(Ok(()))
         };
 
         // Emit an Encrypted event for both new-pairing and resumed-bond paths.
@@ -1180,7 +1187,9 @@ impl<'d> SecurityManager<'d> {
                             connections,
                             storage,
                         );
-                        let _ = self.handle_security_error(connections, storage, &res);
+                        // No SMP Pairing Failed for an HCI event (as in
+                        // handle_encryption_failure): the link is encrypted, and a
+                        // bonded central reads it as a bond problem.
                         if res.is_err() {
                             // FW-BLE-SMP-NONFATAL (2): don't keep this link's poisoned SM.
                             self.reset_pairing_sm(storage);
@@ -1613,6 +1622,43 @@ mod tests {
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             // A key refresh on the bonded link: no InvalidState, no Pairing Failed.
             unwrap!(inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage));
+            assert_eq!(storage.security_level, SecurityLevel::Encrypted);
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn refused_encryption_event_mid_pairing_takes_the_bond_level() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(8);
+        let current = Identity::from(Address::random([0x15, 2, 3, 4, 5, 6]));
+        unwrap!(mgr.connect(handle, current.addr, LeConnRole::Peripheral, ConnParams::new()));
+
+        let mut inner = test_inner(current.addr);
+        inner.pairing_sm = None;
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(BondInformation::new(
+            current,
+            LongTermKey::new(4),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+        let events = SecurityEvents::new();
+        let cmd = SmpCommand {
+            command: Command::PairingRequest,
+            payload: &[0x03, 0, 0x08, 16, 0, 0],
+            handle,
+            peer_identity: current,
+        };
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            // Mid-pairing (waiting for the public key): the SM refuses the event...
+            unwrap!(inner.handle_peripheral(&mut bonds, &events, &cmd, mgr, storage));
+            assert_eq!(
+                inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage),
+                Err(Error::InvalidState)
+            );
+            // ...but the link is encrypted with the bond, and says so.
             assert_eq!(storage.security_level, SecurityLevel::Encrypted);
             Ok(())
         }));
