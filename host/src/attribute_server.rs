@@ -921,13 +921,14 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
 
     /// Get the client-specific attribute table for a connection
     pub fn get_client_att_table(&self, connection: &Connection<'_, P>) -> Option<ClientAttTable> {
-        self.client_att_tables.get_client_att_table(&connection.peer_identity())
+        self.client_att_tables
+            .get_client_att_table(connection.handle(), &connection.peer_identity())
     }
 
     /// Set the client-specific attribute table for a connection
     pub fn set_client_att_table(&self, connection: &Connection<'_, P>, table: &ClientAttTableView<'_>) {
         self.client_att_tables
-            .set_client_att_table(&connection.peer_identity(), table);
+            .set_client_att_table(connection.handle(), &connection.peer_identity(), table);
     }
 }
 

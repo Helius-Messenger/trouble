@@ -660,27 +660,29 @@ impl<M: RawMutex, const CONN_MAX: usize> ClientAttTables<M, CONN_MAX> {
         })
     }
 
-    pub(crate) fn get_client_att_table(&self, peer_identity: &Identity) -> Option<ClientAttTable> {
+    // These three resolve the slot like every other lookup (`slot_index`): the
+    // connection's own slot first. On identity alone, a released slot that
+    // still carries the peer's bonded identity (kept for its CCCD cache) could
+    // come first, so a restore after a bonded reconnect went into the stale
+    // slot while notifications read the live one: the peer stayed unsubscribed.
+    pub(crate) fn get_client_att_table(&self, handle: ConnHandle, peer_identity: &Identity) -> Option<ClientAttTable> {
         self.state.lock(|n| {
             let n = n.borrow();
-            for (client, table) in n.iter() {
-                if client.identity.match_identity(peer_identity) {
-                    return Some(table.clone());
-                }
-            }
-            None
+            Self::slot_index(&n, handle, peer_identity).map(|i| n[i].1.clone())
         })
     }
 
-    pub(crate) fn set_client_att_table(&self, peer_identity: &Identity, table: &ClientAttTableView<'_>) {
+    pub(crate) fn set_client_att_table(
+        &self,
+        handle: ConnHandle,
+        peer_identity: &Identity,
+        table: &ClientAttTableView<'_>,
+    ) {
         self.state.lock(|n| {
             let mut n = n.borrow_mut();
-            for (client, t) in n.iter_mut() {
-                if client.identity.match_identity(peer_identity) {
-                    trace!("Setting client attribute table {:?} for {:?}", table, peer_identity);
-                    t.set_values(table);
-                    break;
-                }
+            if let Some(i) = Self::slot_index(&n, handle, peer_identity) {
+                trace!("Setting client attribute table {:?} for {:?}", table, peer_identity);
+                n[i].1.set_values(table);
             }
         })
     }
@@ -688,13 +690,15 @@ impl<M: RawMutex, const CONN_MAX: usize> ClientAttTables<M, CONN_MAX> {
     pub(crate) fn update_identity(&self, identity: Identity) -> Result<(), Error> {
         self.state.lock(|n| {
             let mut n = n.borrow_mut();
-            for (client, _) in n.iter_mut() {
-                if identity.match_identity(&client.identity) {
-                    client.set_identity(identity);
-                    return Ok(());
-                }
-            }
-            Err(Error::NotFound)
+            // No handle comes with this call: a slot a live link holds wins.
+            let matches = |c: &Client| identity.match_identity(&c.identity);
+            let i = n
+                .iter()
+                .position(|(c, _)| c.handle.is_some() && matches(c))
+                .or_else(|| n.iter().position(|(c, _)| matches(c)))
+                .ok_or(Error::NotFound)?;
+            n[i].0.set_identity(identity);
+            Ok(())
         })
     }
 }
@@ -771,6 +775,49 @@ mod tests {
         // live peer B survives. Under the old always-slot-0 rule both A and B
         // ended up sharing one slot and B was the one destroyed.
         assert_eq!(notify(hb, &b), Some([0x01u8, 0x00]), "a live peer was evicted");
+    }
+
+    /// A restore for a reconnected bonded peer goes to the slot its link holds,
+    /// not to a released slot that still carries the same identity.
+    #[test]
+    fn restore_lands_in_the_live_slot_not_a_stale_one_with_the_same_identity() {
+        use bt_hci::param::{AddrKind, BdAddr, ConnHandle};
+        use core::cell::RefCell;
+        use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+        use embassy_sync::blocking_mutex::Mutex;
+
+        use super::{Client, ClientAttTables};
+        use crate::{Address, Identity};
+
+        const CCCD: u16 = 53;
+        let mut builder = ClientAttTable::builder();
+        builder.push(CCCD, 2, false);
+        let base = builder.build();
+        let tables: ClientAttTables<NoopRawMutex, 2> = ClientAttTables {
+            state: Mutex::new(RefCell::new(core::array::from_fn(|_| {
+                (Client::default(), base.clone())
+            }))),
+        };
+        let bonded: Identity = Address::new(AddrKind::PUBLIC, BdAddr::new([1, 2, 3, 4, 5, 6])).into();
+        let (old, new) = (ConnHandle::new(1), ConnHandle::new(2));
+
+        // The old link's slot is released with the bonded identity.
+        tables.connect(old, &bonded).unwrap();
+        tables.disconnect(old, &bonded, true);
+        // The peer reconnects from an address not resolved yet: a fresh slot.
+        tables.connect(new, &Identity::default()).unwrap();
+
+        // After encryption the link reports the bonded identity; the application restores the CCCDs.
+        let mut saved = base.clone();
+        saved.write(CCCD, 0, &[0x01, 0x00]).unwrap();
+        tables.set_client_att_table(new, &bonded, &saved.view());
+
+        // Notifications read by handle: they must see the restored value.
+        assert_eq!(tables.with_value(new, &bonded, CCCD, |v| v[0]), Some(0x01));
+        assert_eq!(
+            tables.get_client_att_table(new, &bonded).unwrap().get(CCCD),
+            Some(&[0x01u8, 0x00][..])
+        );
     }
 
     /// Regression: two connections that have not yet encrypted BOTH report the
