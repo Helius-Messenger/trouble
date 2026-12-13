@@ -105,6 +105,9 @@ struct State {
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     default_link_credits: usize,
+    /// The controller's ACL data packet length (0 until it has been read): a
+    /// PDU longer than this goes out as several packets, one credit each.
+    acl_len: usize,
     /// Controller-to-host flow control is on: every ACL packet the controller
     /// delivers is a credit the host owes back.
     #[cfg(feature = "controller-host-flow-control")]
@@ -228,6 +231,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 default_link_credits: 0,
+                acl_len: 0,
                 #[cfg(feature = "controller-host-flow-control")]
                 rx_flow: false,
                 #[cfg(feature = "controller-host-flow-control")]
@@ -1009,6 +1013,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
+    pub(crate) fn set_acl_len(&self, len: usize) {
+        self.state.borrow_mut().acl_len = len;
+    }
+
     pub(crate) const fn default_att_mtu(&self) -> u16 {
         (P::MTU - 4) as u16
     }
@@ -1139,21 +1147,22 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     /// Only a PDU whose link can take it now: one that has a controller credit
-    /// and is not mid-PDU for another sender. Links are served round robin and
-    /// each keeps its own order; a link without credits is skipped, not waited
-    /// for.
-    // ponytail: one credit is checked, not one per fragment, so a PDU longer
-    // than the controller's ACL size can still make the TX loop wait for that
-    // link's next credits (ATT PDUs fit one ACL packet on DLE links). Check
-    // `len.div_ceil(acl_max)` here if fragmented PDUs become common.
+    /// for every ACL packet the PDU is sent as, and is not mid-PDU for another
+    /// sender. Links are served round robin and each keeps its own order; a
+    /// link without the credits is skipped, not waited for. (With one credit
+    /// checked for a PDU of several packets, the TX loop took the PDU and then
+    /// waited on that link for the rest, which is the stall the per-link
+    /// queues are there to prevent.)
     fn poll_outbound(&self, cx: &mut Context<'_>) -> Poll<(ConnHandle, Pdu<P::Packet>)> {
         let mut state = self.state.borrow_mut();
         let mut connections = self.connections.borrow_mut();
-        // No more than a link can ever have (0 before the controller is read).
-        let need = state.default_link_credits.min(1);
+        let (total, acl_len) = (state.default_link_credits, state.acl_len);
+        // Never more than a link can have at all (0 before the controller is
+        // read): a PDU of more packets than that is sent as credits come back.
+        let need = |len: usize| if acl_len == 0 { 1 } else { len.div_ceil(acl_len).max(1) }.min(total);
         let live =
             |s: &ConnectionStorage<P::Packet>| matches!(s.state, ConnectionState::Connecting | ConnectionState::Connected);
-        let ready = |s: &ConnectionStorage<P::Packet>| s.link_credits >= need && !s.acl_send_locked;
+        let ready = |s: &ConnectionStorage<P::Packet>, len: usize| s.link_credits >= need(len) && !s.acl_send_locked;
 
         #[cfg(feature = "security")]
         {
@@ -1161,9 +1170,13 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if held.is_none() {
                 *held = self.smp_outbound.try_receive().ok();
             }
-            if let Some((h, _)) = held.as_ref() {
+            if let Some((h, pdu)) = held.as_ref() {
                 // A link that is gone gets its PDU too: the TX loop drops it.
-                if connections.iter().find(|s| s.handle == *h && live(s)).map_or(true, ready) {
+                if connections
+                    .iter()
+                    .find(|s| s.handle == *h && live(s))
+                    .map_or(true, |s| ready(s, pdu.len()))
+                {
                     if let Some(smp) = held.take() {
                         return Poll::Ready(smp);
                     }
@@ -1182,7 +1195,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if !live(storage) {
                 storage.tx.clear();
                 dropped = true;
-            } else if ready(storage) {
+            } else if storage.tx.front().is_some_and(|pdu| ready(storage, pdu.len())) {
                 if let Some(pdu) = storage.tx.pop_front() {
                     state.tx_next = (index + 1) % n;
                     self.outbound_waiters.borrow_mut().wake();
@@ -2339,6 +2352,27 @@ pub(crate) mod tests {
             panic!("link A not resumed");
         };
         assert_eq!((h, p.len()), (a, 1));
+
+        // A PDU of two ACL packets waits for two credits, not one: taken with
+        // one, the TX loop would wait on this link for the other.
+        mgr.set_link_credits(2);
+        mgr.set_acl_len(27);
+        {
+            let Poll::Ready(Ok(lock)) = mgr.poll_acquire_acl_send_lock(a, None) else {
+                panic!("expected the send lock");
+            };
+            let Poll::Ready(Ok(mut grant)) = lock.poll_request_to_send(1, None) else {
+                panic!("expected a credit");
+            };
+            grant.confirm(1);
+        }
+        unwrap!(mgr.try_outbound(a, pdu(28)));
+        assert!(poll_once(mgr.outbound()).is_pending());
+        unwrap!(mgr.confirm_sent(a, 1));
+        let Poll::Ready((h, p)) = poll_once(mgr.outbound()) else {
+            panic!("link A not resumed");
+        };
+        assert_eq!((h, p.len()), (a, 28));
 
         // A link that goes away takes its queue with it.
         unwrap!(mgr.try_outbound(b, pdu(4)));

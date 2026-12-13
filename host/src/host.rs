@@ -1981,6 +1981,9 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         host.state
             .connections
             .set_link_credits(ret.total_num_le_acl_data_packets as usize);
+        host.state
+            .connections
+            .set_acl_len(ret.le_acl_data_packet_length as usize);
 
         #[cfg(not(feature = "controller-host-flow-control"))]
         {
