@@ -42,6 +42,10 @@ pub mod ev {
     /// An inbound PDU was dropped for lack of a pool packet or queue room, and
     /// its link disconnected: `b` = handle.
     pub const RX_NO_MEMORY: u8 = 10;
+    /// A connection event did not fit the link's event queue and was dropped: `b` = handle.
+    pub const EVENT_DROPPED: u8 = 11;
+    /// A security event did not fit the control task's queue.
+    pub const SECURITY_EVENT_DROPPED: u8 = 12;
 }
 
 /// Install the hook. It is called from the host's tasks: keep it short and non-blocking.

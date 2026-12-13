@@ -117,8 +117,6 @@ struct State {
     /// Credits for packets that no live connection accounts for (the link was
     /// already closing when they arrived, or its slot was reused). The
     /// controller keeps counting them until they are handed back.
-    // One entry: the count is what the controller needs; a second dead handle
-    // in the same instant is folded into the first.
     #[cfg(feature = "controller-host-flow-control")]
     rx_orphan: RxOwed,
     /// Credits whose return the controller refused. They go again behind the
@@ -406,7 +404,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     _ => {}
                 }
 
-                entry.events.try_send(event).map_err(|_| Error::OutOfMemory)?;
+                // Callers mostly ignore this error: leave a record of the loss.
+                if entry.events.try_send(event).is_err() {
+                    warn!("[link] event queue full on {:?}: event dropped", handle);
+                    crate::diag::emit(crate::diag::ev::EVENT_DROPPED, handle.raw(), 0);
+                    return Err(Error::OutOfMemory);
+                }
                 return Ok(());
             }
         }

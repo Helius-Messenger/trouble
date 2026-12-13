@@ -207,7 +207,11 @@ impl SecurityEvents {
     }
 
     fn try_send(&self, event: SecurityEventData) -> Result<(), Error> {
-        self.queue.try_send(event).map_err(|_| Error::OutOfMemory)
+        self.queue.try_send(event).map_err(|_| {
+            warn!("[smp] security event queue full: event dropped");
+            crate::diag::emit(crate::diag::ev::SECURITY_EVENT_DROPPED, 0, 0);
+            Error::OutOfMemory
+        })
     }
 
     /// The pairing timeout moved: have the control task re-arm its deadline.
