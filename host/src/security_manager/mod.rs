@@ -8,7 +8,7 @@ pub(crate) mod crypto;
 mod p256_cortex_m4;
 mod pairing;
 mod types;
-use core::cell::{Ref, RefCell};
+use core::cell::{Cell, Ref, RefCell};
 use core::future::{poll_fn, Future};
 use core::task::Poll;
 
@@ -185,6 +185,51 @@ impl<P: PacketPool> TxPacket<P> {
     }
 }
 
+/// Work for the control task: queued events, plus "the pairing timeout moved".
+///
+/// The timeout change is a flag, not a queue entry: it was sent for every SMP
+/// PDU handled or sent, so one pairing filled the 3-deep queue while the
+/// control task was inside an HCI command, and the next real event (an LTK
+/// request, the encryption start) no longer fit.
+pub(crate) struct SecurityEvents {
+    queue: Channel<NoopRawMutex, SecurityEventData, 3>,
+    timer_changed: Cell<bool>,
+    timer_waker: RefCell<WakerRegistration>,
+}
+
+impl SecurityEvents {
+    pub(crate) const fn new() -> Self {
+        Self {
+            queue: Channel::new(),
+            timer_changed: Cell::new(false),
+            timer_waker: RefCell::new(WakerRegistration::new()),
+        }
+    }
+
+    fn try_send(&self, event: SecurityEventData) -> Result<(), Error> {
+        self.queue.try_send(event).map_err(|_| Error::OutOfMemory)
+    }
+
+    /// The pairing timeout moved: have the control task re-arm its deadline.
+    fn timer_changed(&self) {
+        self.timer_changed.set(true);
+        self.timer_waker.borrow_mut().wake();
+    }
+
+    fn poll_receive(&self, cx: &mut core::task::Context<'_>) -> Poll<SecurityEventData> {
+        // Any event makes the control task take a fresh deadline.
+        if let Poll::Ready(event) = self.queue.poll_receive(cx) {
+            self.timer_changed.set(false);
+            return Poll::Ready(event);
+        }
+        if self.timer_changed.replace(false) {
+            return Poll::Ready(SecurityEventData::TimerChange);
+        }
+        self.timer_waker.borrow_mut().register(cx.waker());
+        Poll::Pending
+    }
+}
+
 /// Inner mutable state of the security manager
 struct Inner {
     /// Persistent LESC keypair
@@ -263,7 +308,7 @@ impl Inner {
     fn handle_peripheral<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         cmd: &SmpCommand<'_>,
         connections: &ConnectionManager<'_, P>,
         storage: &ConnectionStorage<P::Packet>,
@@ -379,7 +424,7 @@ impl Inner {
     fn handle_central<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         cmd: &SmpCommand<'_>,
         connections: &ConnectionManager<'_, P>,
         storage: &ConnectionStorage<P::Packet>,
@@ -448,7 +493,7 @@ impl Inner {
     fn handle_pairing_event<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         pairing_event: pairing::Event,
         connections: &ConnectionManager<'_, P>,
         storage: &ConnectionStorage<P::Packet>,
@@ -469,7 +514,7 @@ impl Inner {
             let res = sm.handle_event(pairing_event, &mut ops);
             if res.is_ok() {
                 sm.reset_timeout();
-                let _ = events.try_send(SecurityEventData::TimerChange);
+                events.timer_changed();
             }
             res
         } else {
@@ -480,7 +525,7 @@ impl Inner {
     fn handle_encryption_success<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         encrypted: bool,
         connections: &ConnectionManager<'_, P>,
         storage: &mut ConnectionStorage<P::Packet>,
@@ -516,7 +561,7 @@ impl Inner {
             }
             if sm.result().is_some() {
                 self.finished_waker.wake();
-                let _ = events.try_send(SecurityEventData::TimerChange);
+                events.timer_changed();
             }
             res
         } else {
@@ -559,7 +604,7 @@ impl Inner {
     fn handle_encryption_failure<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         connections: &ConnectionManager<'_, P>,
         storage: &mut ConnectionStorage<P::Packet>,
     ) {
@@ -594,7 +639,7 @@ impl Inner {
             // delete its bond information, preventing future re-encryption.
             if sm.result().is_some() {
                 self.finished_waker.wake();
-                let _ = events.try_send(SecurityEventData::TimerChange);
+                events.timer_changed();
             }
         }
     }
@@ -602,7 +647,7 @@ impl Inner {
     fn initiate<P: PacketPool>(
         &mut self,
         bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        events: &SecurityEvents,
         connections: &ConnectionManager<'_, P>,
         storage: &ConnectionStorage<<P as PacketPool>::Packet>,
         user_initiated: bool,
@@ -668,7 +713,7 @@ pub struct SecurityManager<'d> {
     /// Bond storage (externally owned by HostResources)
     bonds: &'d RefCell<VecView<BondInformation>>,
     /// Received events
-    events: Channel<NoopRawMutex, SecurityEventData, 3>,
+    events: SecurityEvents,
 }
 
 impl<'d> SecurityManager<'d> {
@@ -716,7 +761,7 @@ impl<'d> SecurityManager<'d> {
                 secure_connections_only: false,
             }),
             bonds,
-            events: Channel::new(),
+            events: SecurityEvents::new(),
         }
     }
 
@@ -971,7 +1016,7 @@ impl<'d> SecurityManager<'d> {
             if result.is_ok() {
                 if let Some(sm) = inner.pairing_sm.as_mut() {
                     sm.reset_timeout();
-                    let _ = self.events.try_send(SecurityEventData::TimerChange);
+                    self.events.timer_changed();
                 }
             }
         }
@@ -1074,11 +1119,25 @@ impl<'d> SecurityManager<'d> {
         match event.kind {
             LeEventKind::LeLongTermKeyRequest => {
                 let event_data = LeLongTermKeyRequest::from_hci_bytes_complete(event.data)?;
-                self.try_send_event(SecurityEventData::SendLongTermKey(
-                    event_data.handle,
-                    event_data.encrypted_diversifier,
-                    event_data.random_number,
-                ))?;
+                if self
+                    .try_send_event(SecurityEventData::SendLongTermKey(
+                        event_data.handle,
+                        event_data.encrypted_diversifier,
+                        event_data.random_number,
+                    ))
+                    .is_err()
+                {
+                    // No room to hand the request to the control task. This is one
+                    // link's problem, not the host's (the error used to end the
+                    // runner and drop every link). Unanswered, the controller
+                    // would hold the link until its LL response timeout: drop it
+                    // now, the central reconnects and asks again.
+                    warn!("[smp] LTK request for {:?} dropped (event queue full), disconnecting", event_data.handle);
+                    connections.request_handle_disconnect(
+                        event_data.handle,
+                        bt_hci::param::DisconnectReason::RemoteDeviceTerminatedConnLowResources,
+                    );
+                }
             }
             _ => (),
         }
@@ -1226,7 +1285,7 @@ impl<'d> SecurityManager<'d> {
 
     /// Send a packet
     fn try_send_event(&self, event: SecurityEventData) -> Result<(), Error> {
-        self.events.try_send(event).map_err(|_| Error::OutOfMemory)
+        self.events.try_send(event)
     }
 
     /// Poll for security manager work
@@ -1245,7 +1304,7 @@ impl<'d> SecurityManager<'d> {
 
 struct PairingOpsImpl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> {
     bonds: &'sm mut VecView<BondInformation>,
-    events: &'sm Channel<NoopRawMutex, SecurityEventData, 3>,
+    events: &'sm SecurityEvents,
     secret_key: &'sm crypto::SecretKey,
     public_key: &'sm crypto::PublicKey,
     passkey: Option<u32>,
@@ -1261,7 +1320,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         let len = packet.total_size();
         trace!("[security manager] Send {} {}", packet.command, len);
         self.connections.try_outbound_smp(self.conn_handle, packet.into_pdu())?;
-        let _ = self.events.try_send(SecurityEventData::TimerChange);
+        self.events.timer_changed();
         Ok(())
     }
 
@@ -1305,9 +1364,13 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
             encryption_key_len,
         };
         self.try_update_bond_information(&bond_info)?;
-        self.events
-            .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond_info.clone()))
-            .map_err(|_| Error::OutOfMemory)?;
+        // Only a central starts encryption; a peripheral waits for the central's
+        // LTK request. Queueing the no-op event for a peripheral only gave its
+        // pairing a way to fail when the queue was full.
+        if self.storage.role == LeConnRole::Central {
+            self.events
+                .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond_info.clone()))?;
+        }
         Ok(bond_info)
     }
 
@@ -1316,9 +1379,10 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
             return Ok(None);
         }
         if let Some(bond) = self.find_bond() {
-            self.events
-                .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond.clone()))
-                .map_err(|_| Error::OutOfMemory)?;
+            if self.storage.role == LeConnRole::Central {
+                self.events
+                    .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond.clone()))?;
+            }
             Ok(Some(bond))
         } else {
             Ok(None)
@@ -1348,7 +1412,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         );
         self.storage.events.try_send(event).map_err(|_| Error::OutOfMemory)?;
         if timer_changed {
-            let _ = self.events.try_send(SecurityEventData::TimerChange);
+            self.events.timer_changed();
         }
         Ok(())
     }
@@ -1442,7 +1506,7 @@ mod tests {
             SecurityLevel::EncryptedAuthenticated,
             true,
         )));
-        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let events = SecurityEvents::new();
 
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             unwrap!(inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage));
@@ -1469,7 +1533,7 @@ mod tests {
             SecurityLevel::Encrypted,
             true,
         )));
-        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let events = SecurityEvents::new();
 
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             inner.handle_encryption_failure(&mut bonds, &events, mgr, storage);
@@ -1491,7 +1555,7 @@ mod tests {
         // `other` is mid-pairing (a fresh peripheral SM has no result yet).
         let mut inner = test_inner(other);
         let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
-        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let events = SecurityEvents::new();
         let cmd = SmpCommand {
             command: Command::PairingRequest,
             payload: &[0; 6],
@@ -1540,7 +1604,7 @@ mod tests {
             SecurityLevel::Encrypted,
             true,
         )));
-        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let events = SecurityEvents::new();
 
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             // A key refresh on the bonded link: no InvalidState, no Pairing Failed.
@@ -1548,6 +1612,30 @@ mod tests {
             assert_eq!(storage.security_level, SecurityLevel::Encrypted);
             Ok(())
         }));
+    }
+
+    #[test]
+    fn timer_changes_do_not_fill_the_event_queue() {
+        let events = SecurityEvents::new();
+        for _ in 0..10 {
+            events.timer_changed();
+        }
+        for _ in 0..3 {
+            unwrap!(events.try_send(SecurityEventData::Timeout));
+        }
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        for _ in 0..3 {
+            assert!(matches!(
+                events.poll_receive(&mut cx),
+                Poll::Ready(SecurityEventData::Timeout)
+            ));
+        }
+        assert!(events.poll_receive(&mut cx).is_pending());
+        events.timer_changed();
+        assert!(matches!(
+            events.poll_receive(&mut cx),
+            Poll::Ready(SecurityEventData::TimerChange)
+        ));
     }
 
     #[test]
@@ -1560,7 +1648,7 @@ mod tests {
 
         let mut inner = test_inner(other);
         let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
-        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let events = SecurityEvents::new();
 
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             assert_eq!(
