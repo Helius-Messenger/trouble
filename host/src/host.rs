@@ -775,6 +775,50 @@ where
         Some(packet)
     }
 
+    /// The link's GATT task is not taking its inbound PDUs and its queue is
+    /// full. Waiting here is not an option: this is the one loop that also
+    /// reads the controller's events, completed-packets among them, so the
+    /// whole host would stop behind one slow link. A request is answered
+    /// "insufficient resources" so the client sees a failure it can retry, not
+    /// silence followed by its 30 s transaction timeout; a command has no
+    /// reply and is dropped, on the record.
+    #[cfg(feature = "gatt")]
+    fn att_queue_full(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
+        let data = pdu.as_ref();
+        let opcode = data[0];
+        crate::diag::emit(crate::diag::ev::ATT_RX_DROPPED, handle.raw(), opcode as u32);
+        if att::decode_error_code(opcode).is_none() {
+            warn!("[host] gatt queue full on {:?}: ATT command {:x} dropped", handle, opcode);
+            return;
+        }
+        // The requests that name one attribute carry its handle first.
+        let attribute = match (opcode, data.get(1..3)) {
+            (att::ATT_READ_REQ | att::ATT_READ_BLOB_REQ | att::ATT_WRITE_REQ | att::ATT_PREPARE_WRITE_REQ, Some(h)) => {
+                u16::from_le_bytes([h[0], h[1]])
+            }
+            _ => 0,
+        };
+        warn!("[host] gatt queue full on {:?}: ATT request {:x} refused", handle, opcode);
+        let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
+            request: opcode,
+            handle: attribute,
+            code: att::AttErrorCode::INSUFFICIENT_RESOURCES,
+        }));
+        let l2cap = L2capHeader {
+            channel: L2CAP_CID_ATT,
+            length: rsp.size() as u16,
+        };
+        // The request's own buffer carries the reply: none to allocate.
+        let mut packet = pdu.into_inner();
+        let mut w = WriteCursor::new(packet.as_mut());
+        if w.write_hci(&l2cap).is_ok() && w.write(rsp).is_ok() {
+            let len = w.len();
+            if self.state.connections.try_outbound(handle, Pdu::new(packet, len)).is_err() {
+                warn!("[host] no room for the ATT error reply to {:?}", handle);
+            }
+        }
+    }
+
     pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
@@ -981,7 +1025,9 @@ where
                             self.state.connections.signal_indication_confirmation(acl.handle());
                         }
                         Ok(att::Att::Client(_)) => {
-                            self.state.connections.post_gatt(acl.handle(), pdu)?;
+                            if let Some(pdu) = self.state.connections.post_gatt(acl.handle(), pdu)? {
+                                self.att_queue_full(acl.handle(), pdu);
+                            }
                         }
                         Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
                             // Per BLE spec, ATT_HANDLE_VALUE_CFM must always be sent in response
@@ -1949,7 +1995,11 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "controller-host-flow-control")]
         if P::rx_alive().is_some() {
             const ACL_LEN: u16 = 255;
-            let acl_n = (P::capacity() / 2).max(1) as u16;
+            // ...and no more than one link's GATT queue holds, so that a client
+            // writing faster than its task reads is slowed by the controller
+            // instead of overflowing the queue (the count is of ALL inbound
+            // packets the host holds, so one link can never exceed it).
+            let acl_n = (P::capacity() / 2).min(crate::config::L2CAP_RX_QUEUE_SIZE).max(1) as u16;
             let sized = HostBufferSize::new(ACL_LEN, 0, acl_n, 0)
                 .exec(host.controller)
                 .await
@@ -2500,6 +2550,51 @@ mod tests {
             ble.state.resolving_list_state.borrow().state,
             Some(ResolvingListUpdate::FullSync)
         ));
+    }
+
+    /// A request that finds the GATT queue full is refused in its own buffer; a command is dropped.
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn att_request_on_a_full_gatt_queue_gets_an_error_response() {
+        use bt_hci::param::{AddrKind, BdAddr};
+        use embassy_futures::poll_once;
+
+        use crate::mock_controller::MockController;
+        use crate::pdu::Pdu;
+        use crate::prelude::{ConnParams, DefaultPacketPool};
+        use crate::{Address, HostResources, PacketPool};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let conn = ConnHandle::new(7);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        let att = |bytes: &[u8]| {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..bytes.len()].copy_from_slice(bytes);
+            Pdu::new(packet, bytes.len())
+        };
+
+        // Write Command (no reply exists), then Write Request to attribute 0x1234.
+        ble.att_queue_full(conn, att(&[0x52, 0x34, 0x12, 0xAA]));
+        assert!(poll_once(ble.connections().outbound()).is_pending());
+        ble.att_queue_full(conn, att(&[0x12, 0x34, 0x12, 0xAA]));
+        let Poll::Ready((handle, pdu)) = poll_once(ble.connections().outbound()) else {
+            panic!("no error response");
+        };
+        assert_eq!(handle, conn);
+        // L2CAP (length 5, CID 4), Error Response to opcode 0x12, handle 0x1234, insufficient resources.
+        assert_eq!(pdu.as_ref(), &[5, 0, 4, 0, 0x01, 0x12, 0x34, 0x12, 0x11]);
     }
 
     /// The response to an L2CAP Connection Parameter Update Request uses the identifier of the request.

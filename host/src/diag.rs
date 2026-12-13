@@ -34,6 +34,10 @@ pub mod ev {
     /// gives EVERY link that total as its own credits; whether the controller
     /// shares one pool across links is what this answers on hardware.
     pub const LE_BUFFER_SIZE: u8 = 8;
+    /// An inbound ATT PDU found its link's GATT queue full: `b` = handle,
+    /// `c` = ATT opcode. A request was answered "insufficient resources", a
+    /// command (write without response) was dropped.
+    pub const ATT_RX_DROPPED: u8 = 9;
 }
 
 /// Install the hook. It is called from the host's tasks: keep it short and non-blocking.

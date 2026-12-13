@@ -344,13 +344,17 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         Err(Error::NotFound)
     }
 
+    /// Queue an inbound ATT PDU for the link's GATT task. `Ok(Some(pdu))`
+    /// gives it back when the queue is full, so the caller can answer it.
     #[cfg(feature = "gatt")]
-    pub(crate) fn post_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
+    pub(crate) fn post_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<Option<Pdu<P::Packet>>, Error> {
         for entry in self.connections.borrow().iter() {
             if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
             {
-                entry.gatt.try_send(pdu).map_err(|_| Error::OutOfMemory)?;
-                return Ok(());
+                return Ok(match entry.gatt.try_send(pdu) {
+                    Ok(()) => None,
+                    Err(embassy_sync::channel::TrySendError::Full(pdu)) => Some(pdu),
+                });
             }
         }
         Err(Error::NotFound)
