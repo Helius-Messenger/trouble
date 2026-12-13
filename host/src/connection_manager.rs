@@ -1403,7 +1403,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             // "BLE runner err — restarting; err=BleHost(InvalidState)").
             if let Err(error) = self.security_manager.handle_hci_event(event, self) {
                 match error {
-                    Error::InvalidState | Error::Security(_) => {
+                    // Disconnected/NotFound: the event is for a link that is
+                    // already gone here (it raced a disconnect).
+                    Error::InvalidState | Error::Security(_) | Error::Disconnected | Error::NotFound => {
                         warn!(
                             "security HCI event failed ({:?}) — connection-level failure, host continues",
                             error
@@ -1424,7 +1426,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             // request path can error the same way on a churned link.
             if let Err(error) = self.security_manager.handle_hci_le_event(event, self) {
                 match error {
-                    Error::InvalidState | Error::Security(_) => {
+                    Error::InvalidState | Error::Security(_) | Error::Disconnected | Error::NotFound => {
                         warn!(
                             "security HCI LE event failed ({:?}) — connection-level failure, host continues",
                             error

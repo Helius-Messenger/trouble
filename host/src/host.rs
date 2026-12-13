@@ -2087,6 +2087,17 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                         }
                         Err(BleHostError::BleHost(Error::NotFound)) => true,
                         Err(BleHostError::BleHost(Error::Disconnected)) => true,
+                        // The controller is already taking this link down (a remote
+                        // or supervision disconnect raced ours): its Disconnection
+                        // Complete follows. One link's status, not a reason to end
+                        // the runner and drop the others.
+                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::CMD_DISALLOWED))) => {
+                            warn!(
+                                "[host] disconnect of {:?} disallowed, waiting for its disconnection event",
+                                request.handle()
+                            );
+                            false
+                        }
                         Err(e) => {
                             return Err(e);
                         }
@@ -2242,9 +2253,18 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
                     Err(BleHostError::BleHost(Error::NotFound)) | Err(BleHostError::BleHost(Error::Disconnected)) => {
                         warn!("[host] link disconnected while sending outbound pdu (ignored)");
                     }
+                    // The controller refused data for this handle, typically a
+                    // link it already freed whose Disconnection Complete has not
+                    // been processed yet. That is this link's problem: drop the
+                    // PDU and close the link. Ending the runner here dropped
+                    // every other central too. A dead transport still ends the
+                    // host, through the RX loop's read or the Disconnect below.
                     Err(e) => {
-                        warn!("[host] error sending outbound pdu");
-                        return Err(e);
+                        warn!("[host] error sending outbound pdu to {:?}, disconnecting it", conn);
+                        let _ = e;
+                        host.state
+                            .connections
+                            .request_handle_disconnect(conn, DisconnectReason::RemoteUserTerminatedConn);
                     }
                 },
                 Err(BleHostError::BleHost(Error::NotFound)) => {
