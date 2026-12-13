@@ -2054,11 +2054,12 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "controller-host-flow-control")]
         if P::rx_alive().is_some() {
             const ACL_LEN: u16 = 255;
-            // ...and no more than one link's GATT queue holds, so that a client
-            // writing faster than its task reads is slowed by the controller
-            // instead of overflowing the queue (the count is of ALL inbound
-            // packets the host holds, so one link can never exceed it).
-            let acl_n = (P::capacity() / 2).min(crate::config::L2CAP_RX_QUEUE_SIZE).max(1) as u16;
+            // Not capped at one link's GATT queue: the count is of ALL inbound
+            // packets the host holds, so with that cap one link whose task is
+            // stuck held every credit and no other link received anything,
+            // with no bound. A link that fills its queue is held back by the
+            // RX loop instead (`att_backpressure`), for a bounded time.
+            let acl_n = (P::capacity() / 2).max(1) as u16;
             let sized = HostBufferSize::new(ACL_LEN, 0, acl_n, 0)
                 .exec(host.controller)
                 .await
