@@ -550,7 +550,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) fn request_handle_disconnect(&self, handle: ConnHandle, reason: DisconnectReason) {
         if let Some(mut entry) = self.connection_by_handle_mut(handle) {
-            if entry.state == ConnectionState::Connected && handle == entry.handle {
+            // Also a link the application has not accepted yet: it is as live
+            // in the controller, and nothing else would ever close it.
+            if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
+            {
                 entry.state = ConnectionState::DisconnectRequest(reason);
                 self.state.borrow_mut().disconnect_waker.wake();
                 self.wake_tx();
@@ -726,6 +729,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
+        // Every slot with this handle: once the controller reports the handle
+        // gone, no link has it. Stopping at the first let a stale slot (one
+        // whose own event was missed) take the event and leave the live link's
+        // slot connected for ever.
+        let mut found = false;
         for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
                 storage.disconnect(reason);
@@ -734,8 +742,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 self.state.borrow_mut().rx_credit_waker.wake();
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
-                return Ok(());
+                found = true;
             }
+        }
+        if found {
+            return Ok(());
         }
         warn!("[link][disconnect] connection handle {:?} not found", h);
         Err(Error::NotFound)
@@ -1933,7 +1944,22 @@ impl<P> ConnectionStorage<P> {
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
         self.acl_send_lock_waker.wake();
+        // A bond made just before the link dropped is still a bond: the
+        // application has to see it to store it, or it is gone at the next
+        // reset while the peer keeps its half.
+        #[cfg(feature = "security")]
+        let mut bonded = None;
+        #[cfg(feature = "security")]
+        while let Ok(event) = self.events.try_receive() {
+            if matches!(event, ConnectionEvent::PairingComplete { bond: Some(_), .. }) {
+                bonded = Some(event);
+            }
+        }
         self.events.clear();
+        #[cfg(feature = "security")]
+        if let Some(event) = bonded.filter(|_| config::CONNECTION_EVENT_QUEUE_SIZE >= 2) {
+            let _ = self.events.try_send(event);
+        }
         let _ = self.events.try_send(ConnectionEvent::Disconnected { reason });
         #[cfg(feature = "gatt")]
         {
@@ -2702,6 +2728,64 @@ pub(crate) mod tests {
         handle.disconnect();
 
         assert!(!mgr.is_handle_connected(ConnHandle::new(3)));
+    }
+
+    #[test]
+    fn disconnect_closes_every_slot_with_the_handle_and_unaccepted_links_can_be_closed() {
+        let mgr = setup();
+        let h = ConnHandle::new(4);
+        for addr in [ADDR_1, ADDR_2] {
+            unwrap!(mgr.connect(
+                h,
+                Address::new(AddrKind::RANDOM, BdAddr::new(addr)),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            ));
+        }
+        // Not accepted yet (`Connecting`): a disconnect request still takes.
+        mgr.request_handle_disconnect(h, DisconnectReason::RemoteUserTerminatedConn);
+        assert!(mgr.poll_disconnecting(None).is_ready());
+
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        assert!(mgr
+            .connections
+            .borrow()
+            .iter()
+            .all(|s| s.state == ConnectionState::Disconnected));
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn bond_made_just_before_a_disconnect_is_still_delivered() {
+        use crate::prelude::SecurityLevel;
+        use crate::{BondInformation, LongTermKey};
+
+        let mgr = setup();
+        let h = ConnHandle::new(3);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let bond = BondInformation::new(conn.peer_identity(), LongTermKey::new(3), SecurityLevel::Encrypted, true);
+        unwrap!(mgr.post_handle_event(
+            h,
+            ConnectionEvent::PairingComplete {
+                security_level: SecurityLevel::Encrypted,
+                bond: Some(bond),
+            }
+        ));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+
+        assert!(matches!(
+            block_on(conn.next()),
+            ConnectionEvent::PairingComplete { bond: Some(_), .. }
+        ));
+        assert!(matches!(block_on(conn.next()), ConnectionEvent::Disconnected { .. }));
     }
 
     #[test]
