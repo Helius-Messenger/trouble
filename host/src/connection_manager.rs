@@ -201,6 +201,10 @@ pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     // per-connection SMP queues if concurrent pairings ever matter.
     #[cfg(feature = "security")]
     smp_held: RefCell<Option<(ConnHandle, Pdu<P::Packet>)>>,
+    /// An inbound ATT PDU that found its link's GATT queue full, until the RX
+    /// loop has waited for room (see `BleHost::att_backpressure`).
+    #[cfg(feature = "gatt")]
+    gatt_held: RefCell<Option<(ConnHandle, Pdu<P::Packet>)>>,
     #[cfg(feature = "security")]
     pub(crate) security_manager: SecurityManager<'d>,
 }
@@ -251,6 +255,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             smp_outbound: Channel::new(),
             #[cfg(feature = "security")]
             smp_held: RefCell::new(None),
+            #[cfg(feature = "gatt")]
+            gatt_held: RefCell::new(None),
             #[cfg(feature = "security")]
             security_manager: SecurityManager::new(bond_storage),
         }
@@ -409,6 +415,29 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     /// Queue an inbound ATT PDU for the link's GATT task. `Ok(Some(pdu))`
     /// gives it back when the queue is full, so the caller can answer it.
+    #[cfg(feature = "gatt")]
+    pub(crate) fn hold_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
+        *self.gatt_held.borrow_mut() = Some((handle, pdu));
+    }
+
+    #[cfg(feature = "gatt")]
+    pub(crate) fn take_held_gatt(&self) -> Option<(ConnHandle, Pdu<P::Packet>)> {
+        self.gatt_held.borrow_mut().take()
+    }
+
+    /// Ready when the link's GATT queue has room, or the link is gone. Only
+    /// the RX loop puts PDUs on that queue, so it is the queue's one sender.
+    #[cfg(feature = "gatt")]
+    pub(crate) fn poll_gatt_ready(&self, handle: ConnHandle, cx: &mut Context<'_>) -> Poll<()> {
+        for entry in self.connections.borrow().iter() {
+            if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
+            {
+                return entry.gatt.poll_ready_to_send(cx);
+            }
+        }
+        Poll::Ready(())
+    }
+
     #[cfg(feature = "gatt")]
     pub(crate) fn post_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<Option<Pdu<P::Packet>>, Error> {
         for entry in self.connections.borrow().iter() {

@@ -775,20 +775,52 @@ where
         Some(packet)
     }
 
-    /// The link's GATT task is not taking its inbound PDUs and its queue is
-    /// full. Waiting here is not an option: this is the one loop that also
-    /// reads the controller's events, completed-packets among them, so the
-    /// whole host would stop behind one slow link. A request is answered
-    /// "insufficient resources" so the client sees a failure it can retry, not
-    /// silence followed by its 30 s transaction timeout; a command has no
-    /// reply and is dropped, on the record.
+    /// An inbound ATT PDU found its link's GATT queue full (`handle_acl`
+    /// left it with the connection manager): hold the RX loop back until the
+    /// link's task has taken a PDU, then queue it. While this loop does not
+    /// read, the controller's own buffers fill and its link layer slows the
+    /// peer down, so a client that writes faster than its task reads loses
+    /// nothing. Controller-to-host flow control (where the controller has it)
+    /// already keeps the queue from filling; this is what a controller
+    /// without it gets.
+    ///
+    /// The wait is bounded by [`ATT_RX_BACKPRESSURE`], because this is the
+    /// one loop that also reads the controller's events, completed-packets
+    /// among them: a task that is itself waiting for TX credits can never
+    /// make room, and every other link waits with it.
+    #[cfg(feature = "gatt")]
+    async fn att_backpressure(&self) {
+        let conns = &self.state.connections;
+        let Some((handle, pdu)) = conns.take_held_gatt() else {
+            return;
+        };
+        let _ = embassy_time::with_timeout(ATT_RX_BACKPRESSURE, poll_fn(|cx| conns.poll_gatt_ready(handle, cx))).await;
+        // `Err`: the link went away meanwhile, and its PDU with it.
+        if let Ok(Some(pdu)) = conns.post_gatt(handle, pdu) {
+            self.att_queue_full(handle, pdu);
+        }
+    }
+
+    /// The link's GATT task did not take its inbound PDUs within
+    /// [`ATT_RX_BACKPRESSURE`] and its queue is still full. A request is
+    /// answered "insufficient resources" so the client sees a failure it can
+    /// retry, not silence followed by its 30 s transaction timeout. A command
+    /// (write without response) has no reply: dropping it leaves a hole in
+    /// whatever stream it belonged to that neither side can see, so its link
+    /// is closed, which both sides do see.
     #[cfg(feature = "gatt")]
     fn att_queue_full(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
         let data = pdu.as_ref();
         let opcode = data[0];
         crate::diag::emit(crate::diag::ev::ATT_RX_DROPPED, handle.raw(), opcode as u32);
         if att::decode_error_code(opcode).is_none() {
-            warn!("[host] gatt queue full on {:?}: ATT command {:x} dropped", handle, opcode);
+            warn!(
+                "[host] gatt queue full on {:?}: ATT command {:x} dropped, disconnecting",
+                handle, opcode
+            );
+            self.state
+                .connections
+                .request_handle_disconnect(handle, DisconnectReason::RemoteDeviceTerminatedConnLowResources);
             return;
         }
         // The requests that name one attribute carry its handle first.
@@ -1024,8 +1056,9 @@ where
                             self.state.connections.signal_indication_confirmation(acl.handle());
                         }
                         Ok(att::Att::Client(_)) => {
+                            // Full queue: the RX loop waits for room (`att_backpressure`).
                             if let Some(pdu) = self.state.connections.post_gatt(acl.handle(), pdu)? {
-                                self.att_queue_full(acl.handle(), pdu);
+                                self.state.connections.hold_gatt(acl.handle(), pdu);
                             }
                         }
                         Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
@@ -1474,7 +1507,10 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
             //        trace!("[host] polling took {} ms", (polled - started).as_millis());
             match result {
                 Ok(ControllerToHostPacket::Acl(acl)) => match host.handle_acl(acl, event_handler) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        #[cfg(feature = "gatt")]
+                        host.att_backpressure().await;
+                    }
                     Err(e) => {
                         warn!(
                             "[host] encountered error processing ACL data for {:?}: {:?}",
@@ -1489,6 +1525,19 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 host.state.connections.request_handle_disconnect(
                                     acl.handle(),
                                     DisconnectReason::RemoteUserTerminatedConn,
+                                );
+                            }
+                            // No pool packet (or no queue room) for something this
+                            // link sent: the PDU is gone, and its sender cannot
+                            // know. An ATT request or SMP PDU lost this way stalls
+                            // the peer for 30 s before it drops the link itself, a
+                            // lost write leaves a hole in a stream. Close the link
+                            // now, on the record, instead.
+                            Error::OutOfMemory => {
+                                crate::diag::emit(crate::diag::ev::RX_NO_MEMORY, acl.handle().raw(), 0);
+                                host.state.connections.request_handle_disconnect(
+                                    acl.handle(),
+                                    DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                 );
                             }
                             _ => {}
@@ -2344,6 +2393,17 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
     }
 }
 
+/// How long the RX loop waits for a link's GATT task to make room for an
+/// inbound ATT PDU before it gives up on the PDU (see
+/// `BleHost::att_backpressure`). Nothing else is read from the controller
+/// meanwhile, so this is also the longest one slow link can hold back every
+/// other link's inbound data and events. A task that is merely busy takes a
+/// PDU within a few milliseconds.
+// Not measured on hardware: tune against what the controller buffers while
+// the host does not read.
+#[cfg(feature = "gatt")]
+const ATT_RX_BACKPRESSURE: Duration = Duration::from_millis(200);
+
 pub struct L2capSender<'a, T: Controller, P: PacketPool> {
     pub(crate) controller: &'a T,
     pub(crate) handle: ConnHandle,
@@ -2597,9 +2657,7 @@ mod tests {
             Pdu::new(packet, bytes.len())
         };
 
-        // Write Command (no reply exists), then Write Request to attribute 0x1234.
-        ble.att_queue_full(conn, att(&[0x52, 0x34, 0x12, 0xAA]));
-        assert!(poll_once(ble.connections().outbound()).is_pending());
+        // Write Request to attribute 0x1234.
         ble.att_queue_full(conn, att(&[0x12, 0x34, 0x12, 0xAA]));
         let Poll::Ready((handle, pdu)) = poll_once(ble.connections().outbound()) else {
             panic!("no error response");
@@ -2607,6 +2665,70 @@ mod tests {
         assert_eq!(handle, conn);
         // L2CAP (length 5, CID 4), Error Response to opcode 0x12, handle 0x1234, insufficient resources.
         assert_eq!(pdu.as_ref(), &[5, 0, 4, 0, 0x01, 0x12, 0x34, 0x12, 0x11]);
+
+        // Write Command: no reply exists, so the loss is made visible by closing the link.
+        assert!(ble.connections().poll_disconnecting(None).is_pending());
+        ble.att_queue_full(conn, att(&[0x52, 0x34, 0x12, 0xAA]));
+        assert!(poll_once(ble.connections().outbound()).is_pending());
+        assert!(ble.connections().poll_disconnecting(None).is_ready());
+    }
+
+    /// A PDU that finds the GATT queue full waits for the link's task instead of being dropped.
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn att_pdu_on_a_full_gatt_queue_waits_for_room() {
+        use bt_hci::param::{AddrKind, BdAddr};
+        use embassy_futures::poll_once;
+
+        use crate::mock_controller::MockController;
+        use crate::pdu::Pdu;
+        use crate::prelude::{ConnParams, DefaultPacketPool};
+        use crate::{Address, HostResources, PacketPool};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let conn = ConnHandle::new(7);
+        let conns = ble.connections();
+        conns
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        // Write Commands, each its own value, until the queue is full.
+        let command = |n: u8| {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..4].copy_from_slice(&[0x52, 0x34, 0x12, n]);
+            Pdu::new(packet, 4)
+        };
+        let mut n = 0;
+        let held = loop {
+            match conns.post_gatt(conn, command(n)).unwrap() {
+                None => n += 1,
+                Some(pdu) => break pdu,
+            }
+        };
+        conns.hold_gatt(conn, held);
+
+        let mut wait = core::pin::pin!(ble.att_backpressure());
+        assert!(poll_once(wait.as_mut()).is_pending());
+        // The link's task takes the oldest PDU: the held one goes in, in order.
+        let take = || conns.with_connected_handle(conn, |s| Ok(s.gatt.try_receive().ok().map(|p| p.as_ref()[3])));
+        assert_eq!(take(), Ok(Some(0)));
+        assert!(poll_once(wait.as_mut()).is_ready());
+        let mut last = None;
+        while let Ok(Some(v)) = take() {
+            last = Some(v);
+        }
+        assert_eq!(last, Some(n));
+        // Nothing was dropped, nobody was disconnected.
+        assert!(conns.poll_disconnecting(None).is_pending());
     }
 
     /// The response to an L2CAP Connection Parameter Update Request uses the identifier of the request.
