@@ -284,8 +284,19 @@ impl Inner {
         // reset it (HW-observed on the nRF52840 techo under connect churn: "Failed
         // to handle security manager packet, InvalidState" → LMP Response
         // Timeout). Drop the stale SM so a fresh peripheral SM is created below.
+        //
+        // Only THIS peer's stale SM, though: there is one `pairing_sm` for the
+        // whole host, and dropping another central's pairing in progress failed
+        // both pairings (its next PDU found no SM, and the reset that followed
+        // wiped the new one). A second central is refused instead and can retry;
+        // the active pairing continues.
         if command == Command::PairingRequest && !self.is_idle() {
-            self.pairing_sm = None;
+            if Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).is_some() {
+                self.pairing_sm = None;
+            } else {
+                warn!("[smp] Pairing Request refused: another peer is pairing");
+                return Err(Error::Security(Reason::Busy));
+            }
         }
         if self.is_idle() && command == Command::PairingRequest {
             let local_address = self.connection_local_address(storage)?;
@@ -475,7 +486,13 @@ impl Inner {
         storage: &mut ConnectionStorage<P::Packet>,
     ) -> Result<(), Error> {
         let mut bond = None;
-        let res: Result<(), Error> = if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) {
+        // A finished (or timed out) SM stays for `wait_finished`, but its pairing
+        // is over: a later encryption change or key refresh on the link is the
+        // bond's business. Fed to the SM it hit the FSM catch-all and sent SMP
+        // Pairing Failed to a bonded central over an encrypted link.
+        let res: Result<(), Error> = if let Some(sm) =
+            Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).filter(|sm| sm.result().is_none())
+        {
             let mut ops = PairingOpsImpl {
                 bonds,
                 events,
@@ -550,7 +567,7 @@ impl Inner {
         if has_bond {
             storage.bond_rejected = true;
         }
-        if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) {
+        if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).filter(|sm| sm.result().is_none()) {
             // If we were waiting for bonded encryption, mark the bond as
             // rejected on this connection so the next pairing attempt will
             // skip bonded encryption and initiate fresh pairing instead.
@@ -666,9 +683,19 @@ impl<'d> SecurityManager<'d> {
     /// in a loop, 4/4 re-pair attempts failing until a full reset (the bench
     /// R11 "host LTK mismatch" cascade). The guards call this so a swallowed
     /// failure leaves the SM idle — the next PairingRequest starts clean.
-    pub(crate) fn reset_pairing_sm(&self) {
+    ///
+    /// Only the SM of the link the failure came from: a late SMP PDU or a
+    /// refused Pairing Request on one link must not end another central's
+    /// pairing in progress.
+    pub(crate) fn reset_pairing_sm<P>(&self, storage: &ConnectionStorage<P>) {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            inner.pairing_sm = None;
+            if inner
+                .pairing_sm
+                .take_if(|p| p.peer_address() == Inner::connection_peer_address(storage))
+                .is_some()
+            {
+                inner.finished_waker.wake();
+            }
         }
     }
 
@@ -1091,6 +1118,10 @@ impl<'d> SecurityManager<'d> {
                             storage,
                         );
                         let _ = self.handle_security_error(connections, storage, &res);
+                        if res.is_err() {
+                            // FW-BLE-SMP-NONFATAL (2): don't keep this link's poisoned SM.
+                            self.reset_pairing_sm(storage);
+                        }
                         res
                     })?;
                 }
@@ -1445,6 +1476,76 @@ mod tests {
             assert!(storage.bond_rejected);
             assert!(inner.pairing_sm.is_some());
             assert_eq!(inner.pairing_sm.as_ref().unwrap().peer_address(), other);
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn pairing_request_from_second_peer_is_refused_and_first_pairing_survives() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(5);
+        let current = Identity::from(Address::random([0x13, 2, 3, 4, 5, 6]));
+        let other = Address::random([0x43, 2, 3, 4, 5, 6]);
+        unwrap!(mgr.connect(handle, current.addr, LeConnRole::Peripheral, ConnParams::new()));
+
+        // `other` is mid-pairing (a fresh peripheral SM has no result yet).
+        let mut inner = test_inner(other);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let cmd = SmpCommand {
+            command: Command::PairingRequest,
+            payload: &[0; 6],
+            handle,
+            peer_identity: current,
+        };
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            assert_eq!(
+                inner.handle_peripheral(&mut bonds, &events, &cmd, mgr, storage),
+                Err(Error::Security(Reason::Busy))
+            );
+            assert_eq!(inner.pairing_sm.as_ref().unwrap().peer_address(), other);
+
+            // The NONFATAL reset that follows the refusal is scoped to the link it came from.
+            mgr.security_manager.inner.borrow_mut().pairing_sm = inner.pairing_sm.take();
+            mgr.security_manager.reset_pairing_sm(storage);
+            assert!(mgr.security_manager.is_pairing_in_progress(other));
+            Ok(())
+        }));
+
+        // The owner's own failure does reset it.
+        let owner = ConnHandle::new(6);
+        unwrap!(mgr.connect(owner, other, LeConnRole::Peripheral, ConnParams::new()));
+        unwrap!(mgr.with_connected_handle(owner, |storage| {
+            mgr.security_manager.reset_pairing_sm(storage);
+            Ok(())
+        }));
+        assert!(!mgr.security_manager.is_pairing_in_progress(other));
+    }
+
+    #[test]
+    fn finished_sm_leaves_later_encryption_events_to_the_bond() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(7);
+        let current = Identity::from(Address::random([0x14, 2, 3, 4, 5, 6]));
+        unwrap!(mgr.connect(handle, current.addr, LeConnRole::Peripheral, ConnParams::new()));
+
+        // This peer's own SM, already over (timed out).
+        let mut inner = test_inner(current.addr);
+        inner.pairing_sm.as_mut().unwrap().mark_timeout();
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(BondInformation::new(
+            current,
+            LongTermKey::new(3),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            // A key refresh on the bonded link: no InvalidState, no Pairing Failed.
+            unwrap!(inner.handle_encryption_success(&mut bonds, &events, true, mgr, storage));
+            assert_eq!(storage.security_level, SecurityLevel::Encrypted);
             Ok(())
         }));
     }

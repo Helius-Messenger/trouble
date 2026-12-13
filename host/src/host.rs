@@ -2093,6 +2093,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                     };
                     if force {
                         let _ = host.state.channels.disconnected(request.handle());
+                        host.state.connections.pairing_link_gone(request.handle());
                     }
                     request.confirm(force);
                 }

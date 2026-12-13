@@ -642,6 +642,18 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         Err(Error::NotFound)
     }
 
+    /// The controller no longer knows link `h` (a forced disconnect): end its
+    /// pairing as a Disconnection Complete would, or the state machine stays
+    /// busy for a peer that is gone and refuses everyone else until it times out.
+    pub(crate) fn pairing_link_gone(&self, h: ConnHandle) {
+        #[cfg(feature = "security")]
+        for storage in self.connections.borrow().iter() {
+            if storage.handle == h && storage.state != ConnectionState::Disconnected {
+                self.security_manager.disconnect(storage);
+            }
+        }
+    }
+
     pub(crate) fn connect(
         &self,
         handle: ConnHandle,
@@ -1257,9 +1269,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                                         "SMP command failed ({:?}) — pairing-level failure, host continues",
                                         error
                                     );
-                                    // FW-BLE-SMP-NONFATAL (2): don't keep the
-                                    // poisoned SM (see reset_pairing_sm docs).
-                                    self.security_manager.reset_pairing_sm();
+                                    // FW-BLE-SMP-NONFATAL (2): don't keep this
+                                    // link's poisoned SM (see reset_pairing_sm docs).
+                                    self.security_manager.reset_pairing_sm(storage);
                                 }
                                 _ => {
                                     error!("Failed to handle security manager packet, {:?}", error);
@@ -1293,8 +1305,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                             "security HCI event failed ({:?}) — connection-level failure, host continues",
                             error
                         );
-                        // FW-BLE-SMP-NONFATAL (2): don't keep the poisoned SM.
-                        self.security_manager.reset_pairing_sm();
+                        // The security manager already dropped that link's SM.
                     }
                     _ => return Err(error),
                 }
@@ -1315,8 +1326,6 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                             "security HCI LE event failed ({:?}) — connection-level failure, host continues",
                             error
                         );
-                        // FW-BLE-SMP-NONFATAL (2): don't keep the poisoned SM.
-                        self.security_manager.reset_pairing_sm();
                     }
                     _ => return Err(error),
                 }
