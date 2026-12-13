@@ -11,7 +11,7 @@ pub type Hook = fn(u8, u16, u32);
 static HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Event kinds. Append-only. For the two `LINK_*` kinds `b` = connection
-/// handle and `c` = `tx credits | outbound queue len << 8 | rx packets owed
+/// handle and `c` = `tx credits | that link's TX queue len << 8 | rx packets owed
 /// to the controller << 16 | rx packets alive << 24` (each capped at 255).
 pub mod ev {
     /// A link's state as its ATT MTU reply starts.
@@ -20,7 +20,7 @@ pub mod ev {
     pub const LINK_AT_DISCONNECT: u8 = 2;
     /// Completed-packets event for a handle with no live link: `b` = handle, `c` = packets.
     pub const NOCP_UNKNOWN: u8 = 3;
-    /// A sender found the outbound queue full: `b` = handle, `c` = queue length.
+    /// A sender found its link's TX queue full: `b` = handle, `c` = queue length.
     pub const OUTBOUND_FULL: u8 = 4;
     /// ...and got its PDU queued: `b` = handle.
     pub const OUTBOUND_RESUMED: u8 = 5;
