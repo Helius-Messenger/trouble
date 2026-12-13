@@ -1727,6 +1727,14 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                         EventKind::DisconnectionComplete => {
                             let e = unwrap!(DisconnectionComplete::from_hci_bytes_complete(event.data));
                             let handle = e.handle;
+                            if e.status.to_result().is_err() && host.state.connections.disconnect_failed(handle) {
+                                warn!(
+                                    "[host] disconnect of handle {} failed, status: {:?}; the link is still up",
+                                    handle.raw(),
+                                    e.status
+                                );
+                                continue;
+                            }
                             let reason = if let Err(e) = e.status.to_result() {
                                 info!("[host] disconnection event on handle {}, status: {:?}", handle.raw(), e);
                                 None

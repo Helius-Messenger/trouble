@@ -157,6 +157,12 @@ impl State {
     }
 }
 
+/// How often a Disconnect the controller reported as failed is sent again
+/// before the host closes its side of the link regardless. Each retry is a
+/// full command and event round trip, so this bounds a controller that keeps
+/// failing to a few connection intervals.
+const DISCONNECT_RETRY_MAX: u8 = 3;
+
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
 type GattChannel<P> = Channel<NoopRawMutex, Pdu<P>, { config::L2CAP_RX_QUEUE_SIZE }>;
 
@@ -750,6 +756,39 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
         warn!("[link][disconnect] connection handle {:?} not found", h);
         Err(Error::NotFound)
+    }
+
+    /// Disconnection Complete came with a failure status: the disconnect did
+    /// not happen and the link still exists in the controller (Core spec Vol 4
+    /// Part E 7.7.5). Treating it as a disconnect freed the slot while the
+    /// controller kept the link, a zombie holding one of its connections.
+    ///
+    /// A disconnect this host asked for is asked for again, at most
+    /// [`DISCONNECT_RETRY_MAX`] times; a link this host did not ask to close
+    /// stays as it is. Returns `false` when the retries are used up (or no
+    /// slot has the handle): the caller then closes the slot, as before, since
+    /// nothing else can end a link the controller will not disconnect.
+    pub(crate) fn disconnect_failed(&self, h: ConnHandle) -> bool {
+        let mut kept = false;
+        for storage in self.connections.borrow_mut().iter_mut() {
+            if storage.handle != h {
+                continue;
+            }
+            match storage.state {
+                ConnectionState::Disconnected => {}
+                ConnectionState::Disconnecting(reason) => {
+                    if storage.disconnect_retries >= DISCONNECT_RETRY_MAX {
+                        return false;
+                    }
+                    storage.disconnect_retries += 1;
+                    storage.state = ConnectionState::DisconnectRequest(reason);
+                    self.state.borrow_mut().disconnect_waker.wake();
+                    kept = true;
+                }
+                _ => kept = true,
+            }
+        }
+        kept
     }
 
     /// The controller no longer knows link `h` (a forced disconnect): end its
@@ -1783,6 +1822,9 @@ pub struct ConnectionStorage<P> {
     pub(crate) mtu_pending: Option<u16>,
     /// PDUs waiting for the controller, oldest first (see `ConnectionManager::send`).
     pub(crate) tx: heapless::Deque<Pdu<P>, { config::L2CAP_TX_QUEUE_SIZE }>,
+    /// Disconnects of this link the controller reported as failed (see
+    /// `ConnectionManager::disconnect_failed`).
+    pub(crate) disconnect_retries: u8,
     #[cfg(feature = "gatt")]
     pub gatt: GattChannel<P>,
     #[cfg(feature = "gatt")]
@@ -1922,6 +1964,7 @@ impl<P> ConnectionStorage<P> {
             indication_cfm_waker: WakerRegistration::new(),
             reassembly: PacketReassembly::new(),
             tx: heapless::Deque::new(),
+            disconnect_retries: 0,
             mtu_reply: None,
             mtu_pending: None,
             #[cfg(feature = "security")]
@@ -1939,6 +1982,7 @@ impl<P> ConnectionStorage<P> {
         // The ESP32-S3 controller does not take them back by itself.
         self.reassembly.clear();
         self.tx.clear();
+        self.disconnect_retries = 0;
         self.mtu_reply = None;
         self.mtu_pending = None;
         self.acl_send_locked = false;
@@ -2752,6 +2796,44 @@ pub(crate) mod tests {
             .borrow()
             .iter()
             .all(|s| s.state == ConnectionState::Disconnected));
+    }
+
+    #[test]
+    fn failed_disconnect_is_retried_a_bounded_number_of_times() {
+        let mgr = setup();
+        let h = ConnHandle::new(4);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        // Not asked for by this host: the link stays up.
+        assert!(mgr.disconnect_failed(h));
+        assert!(mgr.is_handle_connected(h));
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        // No slot has the handle: nothing to keep.
+        assert!(!mgr.disconnect_failed(ConnHandle::new(9)));
+
+        mgr.request_handle_disconnect(h, DisconnectReason::RemoteUserTerminatedConn);
+        for _ in 0..DISCONNECT_RETRY_MAX {
+            let Poll::Ready(request) = mgr.poll_disconnecting(None) else {
+                panic!("expected a disconnect request");
+            };
+            request.confirm(false);
+            assert!(mgr.poll_disconnecting(None).is_pending());
+            // The controller reports the disconnect failed: it is asked again.
+            assert!(mgr.disconnect_failed(h));
+        }
+        let Poll::Ready(request) = mgr.poll_disconnecting(None) else {
+            panic!("expected the last retry");
+        };
+        request.confirm(false);
+        // Out of retries: the caller closes the slot.
+        assert!(!mgr.disconnect_failed(h));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        // A new link in the slot starts with a fresh count.
+        assert!(mgr.connections.borrow().iter().all(|s| s.disconnect_retries == 0));
     }
 
     #[cfg(feature = "security")]
