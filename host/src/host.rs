@@ -1920,6 +1920,11 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             "[host] setting txq to {}, fragmenting at {}",
             ret.total_num_le_acl_data_packets as usize, ret.le_acl_data_packet_length as usize
         );
+        crate::diag::emit(
+            crate::diag::ev::LE_BUFFER_SIZE,
+            ret.le_acl_data_packet_length,
+            ret.total_num_le_acl_data_packets as u32,
+        );
         host.state
             .connections
             .set_link_credits(ret.total_num_le_acl_data_packets as usize);

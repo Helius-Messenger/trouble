@@ -29,6 +29,11 @@ pub mod ev {
     /// One PDU took >= 300 ms to reach the controller, or was an ATT MTU
     /// response: `b` = ATT opcode, `c` = ms.
     pub const TX_DONE: u8 = 7;
+    /// What LE Read Buffer Size returned, once per host start: `b` = LE ACL
+    /// data packet length, `c` = total number of LE ACL data packets. The host
+    /// gives EVERY link that total as its own credits; whether the controller
+    /// shares one pool across links is what this answers on hardware.
+    pub const LE_BUFFER_SIZE: u8 = 8;
 }
 
 /// Install the hook. It is called from the host's tasks: keep it short and non-blocking.
