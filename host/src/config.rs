@@ -29,7 +29,10 @@ pub const CONNECTION_EVENT_QUEUE_SIZE: usize = raw::CONNECTION_EVENT_QUEUE_SIZE;
 //
 /// L2CAP TX queue size
 ///
-/// This is the tx queue size for l2cap packets not sent directly in HCI (i.e. attributes).
+/// This is the tx queue size for l2cap packets not sent directly in HCI (i.e. attributes),
+/// for every connection: each has its own queue, so that a link the controller is not
+/// completing packets for holds back only its own senders. Size the packet pool for
+/// `connections * this` queued PDUs on top of what it holds for receiving.
 ///
 /// If the controller does not support tx buffering, increasing this value will allow
 /// a higher throughput between the controller and host.

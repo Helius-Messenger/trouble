@@ -420,7 +420,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let mut data = WriteCursor::new(buf);
 
         if start > end || start == 0 {
-            return Self::error_response(data, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(data, att::ATT_READ_BY_GROUP_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         let (mut header, mut body) = data.split(2)?;
@@ -559,6 +559,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
 
     fn handle_find_type_value(
         &self,
+        connection: &Connection<'_, P>,
         buf: &mut [u8],
         start: u16,
         end: u16,
@@ -569,13 +570,14 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let attr_type = Uuid::new_short(attr_type);
 
         if start > end || start == 0 {
-            return Self::error_response(w, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(w, att::ATT_FIND_BY_TYPE_VALUE_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         w.write(att::ATT_FIND_BY_TYPE_VALUE_RSP)?;
         self.att_table.iterate_from(start, |mut it| {
             while let Some((handle, att)) = it.next() {
-                if handle <= end && att.uuid == attr_type {
+                // Only attributes that the link may read are compared.
+                if handle <= end && att.uuid == attr_type && self.can_read(connection, att).is_ok() {
                     let value = att.data.value();
                     if value == Some(attr_value) {
                         if w.available() < 4 {
@@ -604,7 +606,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         let mut w = WriteCursor::new(buf);
 
         if start > end || start == 0 {
-            return Self::error_response(w, att::ATT_READ_BY_TYPE_REQ, start, AttErrorCode::INVALID_HANDLE);
+            return Self::error_response(w, att::ATT_FIND_INFORMATION_REQ, start, AttErrorCode::INVALID_HANDLE);
         }
 
         let (mut header, mut body) = w.split(2)?;
@@ -637,13 +639,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
             }
             Ok::<(), codec::Error>(())
         })?;
-        // FIND_INFORMATION_RSP "Format" byte (Core spec, Vol 3 Part F, 3.4.3.2):
-        // 0x01 = handle(s) + 16-bit UUID(s), 0x02 = handle(s) + 128-bit UUID(s).
-        // `Uuid::get_type()` returns a uuid-kind tag (16-bit => 0x01, 32-bit =>
-        // 0x02, 128-bit => 0x03), which is NOT the ATT format code, so writing it
-        // straight emits Format=0x03 (reserved) whenever the response carries
-        // 128-bit UUIDs. Map it to the spec value.
-        header.write(if t == 0x01 { 0x01u8 } else { 0x02u8 })?;
+        header.write(t)?;
 
         if body.len() > 2 {
             Ok(header.len() + body.len())
@@ -779,14 +775,10 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         }
     }
 
-    fn handle_read_multiple(&self, buf: &mut [u8], handles: &[u8]) -> Result<usize, codec::Error> {
+    fn handle_read_multiple(&self, buf: &mut [u8]) -> Result<usize, codec::Error> {
+        // Read Multiple Variable is not supported.
         let w = WriteCursor::new(buf);
-        Self::error_response(
-            w,
-            att::ATT_READ_MULTIPLE_REQ,
-            u16::from_le_bytes([handles[0], handles[1]]),
-            AttErrorCode::ATTRIBUTE_NOT_FOUND,
-        )
+        Self::error_response(w, att::ATT_READ_MULTIPLE_REQ, 0, AttErrorCode::REQUEST_NOT_SUPPORTED)
     }
 
     /// Process an event and produce a response if necessary
@@ -829,7 +821,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
                 end_handle,
                 att_type,
                 att_value,
-            }) => self.handle_find_type_value(rx, *start_handle, *end_handle, *att_type, att_value)?,
+            }) => self.handle_find_type_value(connection, rx, *start_handle, *end_handle, *att_type, att_value)?,
 
             AttClient::Request(AttReq::PrepareWrite { handle, offset, value }) => {
                 self.handle_prepare_write(connection, rx, *handle, *offset, value)?
@@ -841,7 +833,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
                 self.handle_read_blob(connection, rx, *handle, *offset)?
             }
 
-            AttClient::Request(AttReq::ReadMultiple { handles }) => self.handle_read_multiple(rx, handles)?,
+            AttClient::Request(AttReq::ReadMultiple { .. }) => self.handle_read_multiple(rx)?,
 
             AttClient::Confirmation(_) => 0,
         };
@@ -929,18 +921,20 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
 
     /// Get the client-specific attribute table for a connection
     pub fn get_client_att_table(&self, connection: &Connection<'_, P>) -> Option<ClientAttTable> {
-        self.client_att_tables.get_client_att_table(&connection.peer_identity())
+        self.client_att_tables
+            .get_client_att_table(connection.handle(), &connection.peer_identity())
     }
 
     /// Set the client-specific attribute table for a connection
     pub fn set_client_att_table(&self, connection: &Connection<'_, P>, table: &ClientAttTableView<'_>) {
         self.client_att_tables
-            .set_client_att_table(&connection.peer_identity(), table);
+            .set_client_att_table(connection.handle(), &connection.peer_identity(), table);
     }
 }
 
 #[cfg(test)]
 mod tests {
+
     use core::task::Poll;
 
     use bt_hci::param::{AddrKind, BdAddr, ConnHandle, LeConnRole};
@@ -951,6 +945,79 @@ mod tests {
     use crate::connection_manager::tests::{setup, ADDR_1};
     use crate::prelude::*;
     use crate::Address;
+
+    // Find By Type Value does not compare a value that the link cannot read.
+    #[test]
+    fn find_type_value_obeys_read_permission() {
+        const SECRET: &[u8] = b"secret";
+        const PUBLIC: &[u8] = b"public";
+        let mut table: AttributeTable<'_, NoopRawMutex, 16> = AttributeTable::new();
+        {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_short(0x1800),
+            });
+            let _ = svc
+                .add_characteristic_small(Uuid::new_short(0x2A00), [CharacteristicProp::Read], *b"secret")
+                .read_permission(PermissionLevel::EncryptionRequired)
+                .build();
+            let _ = svc
+                .add_characteristic_small(Uuid::new_short(0x2A01), [CharacteristicProp::Read], *b"public")
+                .build();
+        }
+        let server = AttributeServer::<_, DefaultPacketPool, 16, 1>::new(table);
+
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let mut buf = [0u8; 32];
+        // The link has no encryption: a guess of the protected value is not found.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2A00, SECRET)
+            .unwrap();
+        // Error response: opcode, request opcode, handle 1, "Attribute Not Found".
+        assert_eq!(
+            &buf[..len],
+            &[att::ATT_ERROR_RSP, att::ATT_FIND_BY_TYPE_VALUE_REQ, 1, 0, 0x0A]
+        );
+        // A public value is still found.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2A01, PUBLIC)
+            .unwrap();
+        assert_eq!(buf[0], att::ATT_FIND_BY_TYPE_VALUE_RSP);
+        assert_eq!(len, 5);
+        // Primary service discovery by UUID still works. The last service ends
+        // at 0xFFFF.
+        let len = server
+            .handle_find_type_value(&conn, &mut buf, 1, u16::MAX, 0x2800, &0x1800u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(buf[0], att::ATT_FIND_BY_TYPE_VALUE_RSP);
+        assert_eq!(&buf[1..len], &[1, 0, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn read_multiple_variable_is_not_supported() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 4> = AttributeTable::new();
+        table.add_service(Service {
+            uuid: Uuid::new_short(0x1800),
+        });
+        let server = AttributeServer::<_, DefaultPacketPool, 4, 1>::new(table);
+        let mut buf = [0u8; 16];
+        let len = server.handle_read_multiple(&mut buf).unwrap();
+        // The handle in error is 0x0000 and the code is "Request Not Supported".
+        assert_eq!(
+            &buf[..len],
+            &[att::ATT_ERROR_RSP, att::ATT_READ_MULTIPLE_REQ, 0, 0, 0x06]
+        );
+    }
 
     #[test]
     fn test_attribute_server_last_handle_of_group() {
@@ -1136,5 +1203,52 @@ mod tests {
             .set_initial_group(0x4433_2211)
             .to_le_bytes();
         assert_eq!(&rsp[4..20], &expected);
+    }
+
+    #[test]
+    fn characteristic_subscription_predicates_read_their_own_cccd_bit() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 8> = AttributeTable::new();
+        let characteristic = {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_short(0x1800),
+            });
+            svc.add_characteristic_small(
+                Uuid::new_short(0x2A00),
+                [CharacteristicProp::Notify, CharacteristicProp::Indicate],
+                [0u8; 2],
+            )
+            .build()
+        };
+        let cccd_handle = characteristic.cccd_handle.expect("notify/indicate adds a CCCD");
+        let server = AttributeServer::<_, DefaultPacketPool, 8, 1>::new(table);
+
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let conn = unwrap!(GattConnection::try_new(conn, &server));
+
+        for (cccd, notify, indicate) in [
+            ([0x00, 0x00], false, false),
+            ([0x01, 0x00], true, false),
+            ([0x02, 0x00], false, true),
+            ([0x03, 0x00], true, true),
+        ] {
+            unwrap!(sealed::DynamicAttributeServer::set(
+                &server,
+                conn.raw(),
+                cccd_handle,
+                &cccd
+            ));
+            assert_eq!(characteristic.should_notify(&conn), notify, "CCCD {cccd:02x?}");
+            assert_eq!(characteristic.should_indicate(&conn), indicate, "CCCD {cccd:02x?}");
+        }
     }
 }

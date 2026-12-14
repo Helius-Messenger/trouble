@@ -5,10 +5,12 @@ use core::future::Future;
 use core::num::NonZeroU16;
 use core::task::{Context, Poll};
 
+#[cfg(feature = "per-connection-address")]
+use bt_hci::param::AdvHandle;
 use bt_hci::param::{AddrKind, BdAddr, ConnHandle, DisconnectReason, LeConnRole, Status};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_sync::waitqueue::WakerRegistration;
+use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 #[cfg(feature = "security")]
 use embassy_time::TimeoutError;
 
@@ -17,6 +19,8 @@ use crate::att::{self, AttServer};
 use crate::connection::SubratingParams;
 use crate::connection::{ConnParams, Connection, ConnectionEvent, SecurityLevel};
 use crate::cursor::WriteCursor;
+#[cfg(feature = "per-connection-address")]
+use crate::host::AdvHandleState::{self, Advertising};
 use crate::host::EventHandler;
 use crate::pdu::Pdu;
 use crate::prelude::sar::PacketReassembly;
@@ -75,7 +79,7 @@ impl PrepareWriteState {
             self.handle = handle;
             self.offset = offset;
             self.len = 0;
-        } else if self.handle != handle || self.offset + self.len != offset {
+        } else if self.handle != handle || u32::from(self.offset) + u32::from(self.len) != u32::from(offset) {
             return Err(crate::att::AttErrorCode::PREPARE_QUEUE_FULL);
         }
 
@@ -101,7 +105,64 @@ struct State {
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     default_link_credits: usize,
+    /// The controller's ACL data packet length (0 until it has been read): a
+    /// PDU longer than this goes out as several packets, one credit each.
+    acl_len: usize,
+    /// Controller-to-host flow control is on: every ACL packet the controller
+    /// delivers is a credit the host owes back.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_flow: bool,
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_credit_waker: WakerRegistration,
+    /// Credits for packets that no live connection accounts for (the link was
+    /// already closing when they arrived, or its slot was reused). The
+    /// controller keeps counting them until they are handed back.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_orphan: RxOwed,
+    /// Credits whose return the controller refused. They go again behind the
+    /// next return, so a refusal that persists is retried at the pace of
+    /// inbound traffic instead of in a loop.
+    #[cfg(feature = "controller-host-flow-control")]
+    rx_failed: RxOwed,
+    /// The TX loop, parked until a link has both a PDU and a credit.
+    tx_waker: WakerRegistration,
+    /// Connection slot the TX loop serves first next time (round robin).
+    tx_next: usize,
 }
+
+/// Rx credits owed to the controller for handles that have no slot (any more).
+#[cfg(feature = "controller-host-flow-control")]
+type RxOwed = heapless::Vec<(ConnHandle, u16), 4>;
+
+#[cfg(feature = "controller-host-flow-control")]
+impl State {
+    fn orphan(&mut self, h: ConnHandle, n: u16) {
+        if n > 0 {
+            Self::owe(&mut self.rx_orphan, h, n);
+            self.rx_credit_waker.wake();
+        }
+    }
+
+    /// Each handle keeps its own count: the controller counts per connection.
+    fn owe(list: &mut RxOwed, h: ConnHandle, n: u16) {
+        if let Some(e) = list.iter_mut().find(|e| e.0 == h) {
+            e.1 = e.1.saturating_add(n);
+        } else if list.push((h, n)).is_err() {
+            // ponytail: a fifth handle is counted under the last one (the total
+            // stays right, as it was when there was one slot for all). Grow the
+            // list if more than four dead handles can be pending at once.
+            if let Some(e) = list.last_mut() {
+                e.1 = e.1.saturating_add(n);
+            }
+        }
+    }
+}
+
+/// How often a Disconnect the controller reported as failed is sent again
+/// before the host closes its side of the link regardless. Each retry is a
+/// full command and event round trip, so this bounds a controller that keeps
+/// failing to a few connection intervals.
+const DISCONNECT_RETRY_MAX: u8 = 3;
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
 type GattChannel<P> = Channel<NoopRawMutex, Pdu<P>, { config::L2CAP_RX_QUEUE_SIZE }>;
@@ -109,8 +170,20 @@ type GattChannel<P> = Channel<NoopRawMutex, Pdu<P>, { config::L2CAP_RX_QUEUE_SIZ
 pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     state: RefCell<State>,
     connections: &'d RefCell<[ConnectionStorage<P::Packet>]>,
-    outbound: Channel<NoopRawMutex, (ConnHandle, Pdu<P::Packet>), { config::L2CAP_TX_QUEUE_SIZE }>,
-    /// SMP's own TX lane, drained ahead of [`Self::outbound`]. The security
+    #[cfg(feature = "per-connection-address")]
+    adv_handles: &'d RefCell<[AdvHandleState]>,
+    /// Senders parked on a FULL per-connection TX queue (`ConnectionStorage::tx`).
+    /// A single sender waker wakes the one it evicts, so two connections' tasks
+    /// both blocked in `send()` woke each other forever — a busy loop that
+    /// starved the controller (HW: nRF link loss with a 2nd central). Every
+    /// parked sender is kept here and woken when the TX loop takes a PDU or a
+    /// link goes away.
+    // ponytail: a fixed 8 tasks. A full list wakes everyone and starts over,
+    // which with more parked TASKS than slots is the same storm again; the
+    // app parks at most one task per connection plus a couple of notifiers.
+    // Size it from the connection count if that stops being true.
+    outbound_waiters: RefCell<MultiWakerRegistration<8>>,
+    /// SMP's own TX lane, drained ahead of the per-connection queues. The security
     /// manager runs synchronously and can only `try_send`, while GATT
     /// notifications `send().await` into `outbound` and keep it full through a
     /// connect-time burst — so a pairing reply on the shared queue lost the race
@@ -119,8 +192,28 @@ pub(crate) struct ConnectionManager<'d, P: PacketPool> {
     /// 30 s). Notifications can never occupy this lane.
     #[cfg(feature = "security")]
     smp_outbound: Channel<NoopRawMutex, (ConnHandle, Pdu<P::Packet>), SMP_TX_QUEUE_SIZE>,
+    /// Head of the SMP lane while its link has no controller credit.
+    // ponytail: the SMP lane is FIFO across links, so this one PDU holds back
+    // other links' SMP (never their data) until its link gets a credit or
+    // goes away. One pairing runs at a time, so that is one link's traffic;
+    // per-connection SMP queues if concurrent pairings ever matter.
+    #[cfg(feature = "security")]
+    smp_held: RefCell<Option<(ConnHandle, Pdu<P::Packet>)>>,
+    /// An inbound ATT PDU that found its link's GATT queue full, until the RX
+    /// loop has waited for room (see `BleHost::att_backpressure`).
+    #[cfg(feature = "gatt")]
+    gatt_held: RefCell<Option<(ConnHandle, Pdu<P::Packet>)>>,
     #[cfg(feature = "security")]
     pub(crate) security_manager: SecurityManager<'d>,
+}
+
+impl<P: PacketPool> Drop for ConnectionManager<'_, P> {
+    fn drop(&mut self) {
+        // The storage is borrowed from `HostResources` and would otherwise keep its pooled packets.
+        for storage in self.connections.borrow_mut().iter_mut() {
+            *storage = ConnectionStorage::new();
+        }
+    }
 }
 
 /// One pairing has at most a couple of SMP PDUs in flight per received
@@ -131,6 +224,7 @@ const SMP_TX_QUEUE_SIZE: usize = 4;
 impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) fn new(
         connections: &'d RefCell<[ConnectionStorage<P::Packet>]>,
+        #[cfg(feature = "per-connection-address")] adv_handles: &'d RefCell<[AdvHandleState]>,
         #[cfg(feature = "security")] bond_storage: &'d RefCell<heapless::VecView<crate::BondInformation>>,
     ) -> Self {
         Self {
@@ -139,11 +233,28 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 default_link_credits: 0,
+                acl_len: 0,
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_flow: false,
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_credit_waker: WakerRegistration::new(),
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_orphan: RxOwed::new(),
+                #[cfg(feature = "controller-host-flow-control")]
+                rx_failed: RxOwed::new(),
+                tx_waker: WakerRegistration::new(),
+                tx_next: 0,
             }),
             connections,
-            outbound: Channel::new(),
+            #[cfg(feature = "per-connection-address")]
+            adv_handles,
+            outbound_waiters: RefCell::new(MultiWakerRegistration::new()),
             #[cfg(feature = "security")]
             smp_outbound: Channel::new(),
+            #[cfg(feature = "security")]
+            smp_held: RefCell::new(None),
+            #[cfg(feature = "gatt")]
+            gatt_held: RefCell::new(None),
             #[cfg(feature = "security")]
             security_manager: SecurityManager::new(bond_storage),
         }
@@ -206,7 +317,36 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) async fn next(&self, index: u8) -> ConnectionEvent {
-        poll_fn(|cx| self.connection(index).events.poll_receive(cx)).await
+        poll_fn(|cx| {
+            let mut storage = self.connection_mut(index);
+            // An MTU request that did not fit the event queue (see
+            // `post_att_mtu_request`). The queue was full then, so this task
+            // has been woken for it.
+            if let Some(mtu) = storage.mtu_pending.take() {
+                return Poll::Ready(ConnectionEvent::RequestAttMtu(crate::connection::AttMtuRequest::new(storage.handle, mtu)));
+            }
+            storage.events.poll_receive(cx)
+        })
+        .await
+    }
+
+    /// The peer asked to exchange the ATT MTU. Neither the request nor its
+    /// answer may be lost: a client that gets no MTU response stays at 23
+    /// bytes, or gives up on the link after its 30 s ATT timeout. So a full
+    /// event queue leaves the request in the link's own slot, and the
+    /// request's buffer is kept to carry the response, which then never
+    /// depends on the pool having a free packet.
+    pub(crate) fn post_att_mtu_request(&self, handle: ConnHandle, mtu: u16, packet: P::Packet) -> Result<(), Error> {
+        let mut storage = self.connection_by_handle_mut(handle).ok_or(Error::NotFound)?;
+        storage.mtu_reply = Some(packet);
+        if storage
+            .events
+            .try_send(ConnectionEvent::RequestAttMtu(crate::connection::AttMtuRequest::new(handle, mtu)))
+            .is_err()
+        {
+            storage.mtu_pending = Some(mtu);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "gatt")]
@@ -264,20 +404,52 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     _ => {}
                 }
 
-                entry.events.try_send(event).map_err(|_| Error::OutOfMemory)?;
+                // Callers mostly ignore this error: leave a record of the loss.
+                if entry.events.try_send(event).is_err() {
+                    warn!("[link] event queue full on {:?}: event dropped", handle);
+                    crate::diag::emit(crate::diag::ev::EVENT_DROPPED, handle.raw(), 0);
+                    return Err(Error::OutOfMemory);
+                }
                 return Ok(());
             }
         }
         Err(Error::NotFound)
     }
 
+    /// Queue an inbound ATT PDU for the link's GATT task. `Ok(Some(pdu))`
+    /// gives it back when the queue is full, so the caller can answer it.
     #[cfg(feature = "gatt")]
-    pub(crate) fn post_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
+    pub(crate) fn hold_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
+        *self.gatt_held.borrow_mut() = Some((handle, pdu));
+    }
+
+    #[cfg(feature = "gatt")]
+    pub(crate) fn take_held_gatt(&self) -> Option<(ConnHandle, Pdu<P::Packet>)> {
+        self.gatt_held.borrow_mut().take()
+    }
+
+    /// Ready when the link's GATT queue has room, or the link is gone. Only
+    /// the RX loop puts PDUs on that queue, so it is the queue's one sender.
+    #[cfg(feature = "gatt")]
+    pub(crate) fn poll_gatt_ready(&self, handle: ConnHandle, cx: &mut Context<'_>) -> Poll<()> {
         for entry in self.connections.borrow().iter() {
             if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
             {
-                entry.gatt.try_send(pdu).map_err(|_| Error::OutOfMemory)?;
-                return Ok(());
+                return entry.gatt.poll_ready_to_send(cx);
+            }
+        }
+        Poll::Ready(())
+    }
+
+    #[cfg(feature = "gatt")]
+    pub(crate) fn post_gatt(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<Option<Pdu<P::Packet>>, Error> {
+        for entry in self.connections.borrow().iter() {
+            if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
+            {
+                return Ok(match entry.gatt.try_send(pdu) {
+                    Ok(()) => None,
+                    Err(embassy_sync::channel::TrySendError::Full(pdu)) => Some(pdu),
+                });
             }
         }
         Err(Error::NotFound)
@@ -374,6 +546,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection(index).peer_identity
     }
 
+    /// Records that advertising set `adv`, advertising as `addr`, made the connection `handle`.
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn set_adv_source(&self, handle: ConnHandle, adv: AdvHandle, addr: Option<BdAddr>) {
+        if let Some(mut storage) = self.connection_by_handle_mut(handle) {
+            storage.adv_handle = Some(adv);
+            storage.local_address = addr;
+        }
+        self.state.borrow_mut().peripheral_waker.wake();
+    }
+
     pub(crate) fn params(&self, index: u8) -> ConnParams {
         self.connection(index).params
     }
@@ -396,14 +578,27 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         if entry.state == ConnectionState::Connected {
             entry.state = ConnectionState::DisconnectRequest(reason);
             self.state.borrow_mut().disconnect_waker.wake();
+            self.wake_tx();
         }
+    }
+
+    /// A link stopped being live, or the TX loop made room: let the TX loop
+    /// drop what that link had queued and let senders parked on a full queue
+    /// look again.
+    fn wake_tx(&self) {
+        self.state.borrow_mut().tx_waker.wake();
+        self.outbound_waiters.borrow_mut().wake();
     }
 
     pub(crate) fn request_handle_disconnect(&self, handle: ConnHandle, reason: DisconnectReason) {
         if let Some(mut entry) = self.connection_by_handle_mut(handle) {
-            if entry.state == ConnectionState::Connected && handle == entry.handle {
+            // Also a link the application has not accepted yet: it is as live
+            // in the controller, and nothing else would ever close it.
+            if matches!(entry.state, ConnectionState::Connecting | ConnectionState::Connected) && handle == entry.handle
+            {
                 entry.state = ConnectionState::DisconnectRequest(reason);
                 self.state.borrow_mut().disconnect_waker.wake();
+                self.wake_tx();
             }
         }
     }
@@ -469,11 +664,93 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn received(&self, h: ConnHandle) -> Result<(), Error> {
-        self.with_connected_handle(h, |storage| {
+        #[cfg(feature = "controller-host-flow-control")]
+        let rx_flow = self.state.borrow().rx_flow;
+        let res = self.with_connected_handle(h, |storage| {
             #[cfg(feature = "connection-metrics")]
             storage.metrics.received(1);
+            #[cfg(feature = "controller-host-flow-control")]
+            if rx_flow {
+                storage.rx_owed = storage.rx_owed.saturating_add(1);
+            }
             Ok(())
-        })
+        });
+        #[cfg(feature = "controller-host-flow-control")]
+        if rx_flow {
+            let mut state = self.state.borrow_mut();
+            // A packet for a link that is closing is dropped by the caller, but the
+            // controller delivered it and waits for its credit all the same.
+            if res.is_err() {
+                state.orphan(h, 1);
+            }
+            state.rx_credit_waker.wake();
+        }
+        res
+    }
+
+    /// Turn on the accounting for controller-to-host flow control.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn set_rx_flow(&self, on: bool) {
+        self.state.borrow_mut().rx_flow = on;
+    }
+
+    /// Credits to hand back to the controller with Host Number Of Completed
+    /// Packets, as `(connection, count)`.
+    ///
+    /// Every inbound packet still alive in the pool keeps one delivered ACL
+    /// packet un-acknowledged; everything above that is returned. The
+    /// controller therefore never has more credit than the pool has room for,
+    /// and holds further data (the link layer stalls the peer, nothing is
+    /// lost) while the application is slow to consume.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn poll_rx_credits(&self, cx: &mut Context<'_>) -> Poll<(ConnHandle, u16)> {
+        let Some(alive) = P::rx_alive() else {
+            return Poll::Pending;
+        };
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let mut connections = self.connections.borrow_mut();
+        let connected = || ConnectionState::Connected;
+        // Credits of dead links go back at once: nothing will consume their packets.
+        let ready = if let Some(orphan) = state.rx_orphan.pop() {
+            Some(orphan)
+        } else if let Some(s) = connections
+            .iter_mut()
+            .find(|s| s.rx_owed > 0 && !matches!(s.state, ConnectionState::Connected | ConnectionState::Connecting))
+        {
+            Some((s.handle, core::mem::take(&mut s.rx_owed)))
+        } else {
+            let owed: usize = connections
+                .iter()
+                .filter(|s| s.state == connected())
+                .map(|s| s.rx_owed as usize)
+                .sum();
+            connections
+                .iter_mut()
+                .find(|s| owed > alive && s.state == connected() && s.rx_owed > 0)
+                .map(|s| {
+                    let n = (s.rx_owed as usize).min(owed - alive) as u16;
+                    s.rx_owed -= n;
+                    (s.handle, n)
+                })
+        };
+        if let Some(ready) = ready {
+            while let Some((h, n)) = state.rx_failed.pop() {
+                State::owe(&mut state.rx_orphan, h, n);
+            }
+            return Poll::Ready(ready);
+        }
+        state.rx_credit_waker.register(cx.waker());
+        P::register_rx_waker(cx.waker());
+        Poll::Pending
+    }
+
+    /// The controller refused Host Number Of Completed Packets for these
+    /// credits. They are still owed: every credit the controller does not get
+    /// back is one inbound packet less it will ever deliver.
+    #[cfg(feature = "controller-host-flow-control")]
+    pub(crate) fn rx_credits_failed(&self, h: ConnHandle, n: u16) {
+        State::owe(&mut self.state.borrow_mut().rx_failed, h, n);
     }
 
     pub(crate) fn is_handle_connected(&self, h: ConnHandle) -> bool {
@@ -494,16 +771,72 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
+        // Every slot with this handle: once the controller reports the handle
+        // gone, no link has it. Stopping at the first let a stale slot (one
+        // whose own event was missed) take the event and leave the live link's
+        // slot connected for ever.
+        let mut found = false;
         for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
                 storage.disconnect(reason);
+                self.wake_tx();
+                #[cfg(feature = "controller-host-flow-control")]
+                self.state.borrow_mut().rx_credit_waker.wake();
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
-                return Ok(());
+                found = true;
             }
+        }
+        if found {
+            return Ok(());
         }
         warn!("[link][disconnect] connection handle {:?} not found", h);
         Err(Error::NotFound)
+    }
+
+    /// Disconnection Complete came with a failure status: the disconnect did
+    /// not happen and the link still exists in the controller (Core spec Vol 4
+    /// Part E 7.7.5). Treating it as a disconnect freed the slot while the
+    /// controller kept the link, a zombie holding one of its connections.
+    ///
+    /// A disconnect this host asked for is asked for again, at most
+    /// [`DISCONNECT_RETRY_MAX`] times; a link this host did not ask to close
+    /// stays as it is. Returns `false` when the retries are used up (or no
+    /// slot has the handle): the caller then closes the slot, as before, since
+    /// nothing else can end a link the controller will not disconnect.
+    pub(crate) fn disconnect_failed(&self, h: ConnHandle) -> bool {
+        let mut kept = false;
+        for storage in self.connections.borrow_mut().iter_mut() {
+            if storage.handle != h {
+                continue;
+            }
+            match storage.state {
+                ConnectionState::Disconnected => {}
+                ConnectionState::Disconnecting(reason) => {
+                    if storage.disconnect_retries >= DISCONNECT_RETRY_MAX {
+                        return false;
+                    }
+                    storage.disconnect_retries += 1;
+                    storage.state = ConnectionState::DisconnectRequest(reason);
+                    self.state.borrow_mut().disconnect_waker.wake();
+                    kept = true;
+                }
+                _ => kept = true,
+            }
+        }
+        kept
+    }
+
+    /// The controller no longer knows link `h` (a forced disconnect): end its
+    /// pairing as a Disconnection Complete would, or the state machine stays
+    /// busy for a peer that is gone and refuses everyone else until it times out.
+    pub(crate) fn pairing_link_gone(&self, h: ConnHandle) {
+        #[cfg(feature = "security")]
+        for storage in self.connections.borrow().iter() {
+            if storage.handle == h && storage.state != ConnectionState::Disconnected {
+                self.security_manager.disconnect(storage);
+            }
+        }
     }
 
     pub(crate) fn connect(
@@ -539,6 +872,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
                 storage.reassembly.clear();
+                storage.tx.clear();
+                storage.mtu_reply = None;
+                storage.mtu_pending = None;
                 #[cfg(feature = "gatt")]
                 {
                     storage.gatt.clear();
@@ -546,6 +882,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 }
                 storage.state = ConnectionState::Connecting;
                 storage.link_credits = default_credits;
+                #[cfg(feature = "controller-host-flow-control")]
+                {
+                    state.orphan(storage.handle, core::mem::take(&mut storage.rx_owed));
+                }
                 storage.acl_send_locked = false;
                 storage.att_mtu = None;
                 storage.handle = handle;
@@ -558,6 +898,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 #[cfg(not(feature = "security"))]
                 let identity = Identity::from(peer_addr);
                 storage.peer_identity = identity;
+                #[cfg(feature = "per-connection-address")]
+                {
+                    storage.adv_handle = None;
+                    storage.local_address = None;
+                }
                 storage.role = role;
                 storage.params = params;
                 #[cfg(feature = "subrating")]
@@ -623,6 +968,13 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if let ConnectionState::Connecting = storage.state {
                 let handle = storage.handle;
                 let r = storage.role;
+                #[cfg(feature = "per-connection-address")]
+                if r == LeConnRole::Peripheral && storage.adv_handle.is_none() {
+                    let sets = self.adv_handles.borrow();
+                    if sets.iter().any(|s| matches!(s, Advertising(_, Some(_)))) {
+                        continue;
+                    }
+                }
                 if r == role {
                     if !peers.is_empty() {
                         for peer in peers.iter() {
@@ -647,6 +999,20 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             }
         }
         Poll::Pending
+    }
+
+    /// Flight-recorder snapshot of every live link (see [`crate::diag`]).
+    pub(crate) fn diag_links(&self, kind: u8) {
+        for storage in self.connections.borrow().iter() {
+            if storage.state != ConnectionState::Disconnected {
+                let q = storage.tx.len().min(255) as u32;
+                #[cfg(feature = "controller-host-flow-control")]
+                let rx = (storage.rx_owed as u32).min(255) << 16 | (P::rx_alive().unwrap_or(255) as u32).min(255) << 24;
+                #[cfg(not(feature = "controller-host-flow-control"))]
+                let rx = 0;
+                crate::diag::emit(kind, storage.handle.raw(), (storage.link_credits as u32).min(255) | q << 8 | rx);
+            }
+        }
     }
 
     pub(crate) fn log_status(&self, verbose: bool) {
@@ -679,6 +1045,26 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
+    /// Give every link an equal share of the controller's LE ACL buffers and
+    /// return it. HCI's Total_Num_LE_ACL_Data_Packets is ONE pool for all
+    /// connections (the ESP controller's is shared); with the whole count per
+    /// link, N links could put N times the pool in flight. A share per link
+    /// (not one global pool) also keeps a link that stops completing packets
+    /// from holding the other links' credits.
+    // ponytail: the share is fixed even with one link up (nRF SDC buffers are
+    // really per link, so a lone T-Echo link runs at half its buffers); a
+    // global pool with a per-link cap if single-link throughput ever matters.
+    // With fewer buffers than slots each link still gets 1 (can over-commit).
+    pub(crate) fn share_link_credits(&self, total: usize) -> usize {
+        let share = (total / self.connections.borrow().len().max(1)).max(1);
+        self.set_link_credits(share);
+        share
+    }
+
+    pub(crate) fn set_acl_len(&self, len: usize) {
+        self.state.borrow_mut().acl_len = len;
+    }
+
     pub(crate) const fn default_att_mtu(&self) -> u16 {
         (P::MTU - 4) as u16
     }
@@ -689,11 +1075,13 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 ConnectionState::Connecting | ConnectionState::Connected if handle == storage.handle => {
                     storage.link_credits += packets;
                     storage.link_credit_waker.wake();
+                    self.state.borrow_mut().tx_waker.wake();
                     return Ok(());
                 }
                 _ => {}
             }
         }
+        crate::diag::emit(crate::diag::ev::NOCP_UNKNOWN, handle.raw(), packets as u32);
         Err(Error::NotFound)
     }
 
@@ -729,39 +1117,145 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection(index).att_mtu.is_some()
     }
 
+    /// Queue `pdu` on its connection's own TX queue, waiting for room.
+    ///
+    /// Each connection has its own queue so that a link the controller stopped
+    /// completing packets for (out of range, a slow central) holds back only
+    /// its own senders: with one shared queue its first PDU without a credit
+    /// stalled the TX loop, and every other central's responses,
+    /// notifications and pairing with it, until the supervision timeout.
     pub(crate) async fn send(&self, index: u8, pdu: Pdu<P::Packet>) {
-        let handle = self.connection(index).handle;
-        self.outbound.send((handle, pdu)).await
+        let mut item = Some(pdu);
+        let mut waited = false;
+        poll_fn(|cx| {
+            let mut connections = self.connections.borrow_mut();
+            let storage = &mut connections[index as usize];
+            let handle = storage.handle;
+            match Self::queue_tx(storage, item.take().unwrap()) {
+                Ok(()) => {
+                    drop(connections);
+                    self.state.borrow_mut().tx_waker.wake();
+                    if waited {
+                        crate::diag::emit(crate::diag::ev::OUTBOUND_RESUMED, handle.raw(), 0);
+                    }
+                    Poll::Ready(())
+                }
+                Err(i) => {
+                    if !waited {
+                        waited = true;
+                        crate::diag::emit(crate::diag::ev::OUTBOUND_FULL, handle.raw(), storage.tx.len() as u32);
+                    }
+                    item = Some(i);
+                    self.outbound_waiters.borrow_mut().register(cx.waker());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// Append to a connection's TX queue; `Err` gives the PDU back when it is
+    /// full. A link that is going away takes the PDU and drops it, as the TX
+    /// loop did when it found the link gone.
+    fn queue_tx(storage: &mut ConnectionStorage<P::Packet>, pdu: Pdu<P::Packet>) -> Result<(), Pdu<P::Packet>> {
+        if !matches!(storage.state, ConnectionState::Connecting | ConnectionState::Connected) {
+            return Ok(());
+        }
+        storage.tx.push_back(pdu)
     }
 
     pub(crate) fn try_send(&self, index: u8, pdu: Pdu<P::Packet>) -> Result<(), Error> {
-        let handle = self.connection(index).handle;
-        self.outbound.try_send((handle, pdu)).map_err(|_| Error::OutOfMemory)
+        Self::queue_tx(&mut self.connection_mut(index), pdu).map_err(|_| Error::OutOfMemory)?;
+        self.state.borrow_mut().tx_waker.wake();
+        Ok(())
     }
 
     pub(crate) fn try_outbound(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
-        self.outbound.try_send((handle, pdu)).map_err(|_| Error::OutOfMemory)
+        // No live link with this handle: nothing to send it on.
+        if let Some(mut storage) = self.connection_by_handle_mut(handle) {
+            Self::queue_tx(&mut storage, pdu).map_err(|_| Error::OutOfMemory)?;
+        }
+        self.state.borrow_mut().tx_waker.wake();
+        Ok(())
     }
 
     /// Queue an SMP PDU on its dedicated lane (see [`Self::smp_outbound`]).
     #[cfg(feature = "security")]
     pub(crate) fn try_outbound_smp(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
-        self.smp_outbound.try_send((handle, pdu)).map_err(|_| Error::OutOfMemory)
+        self.smp_outbound
+            .try_send((handle, pdu))
+            .map_err(|_| Error::OutOfMemory)?;
+        self.state.borrow_mut().tx_waker.wake();
+        Ok(())
     }
 
     /// Next PDU to transmit — SMP first, so pairing never waits behind data.
     pub(crate) async fn outbound(&self) -> (ConnHandle, Pdu<P::Packet>) {
+        poll_fn(|cx| self.poll_outbound(cx)).await
+    }
+
+    /// Only a PDU whose link can take it now: one that has a controller credit
+    /// for every ACL packet the PDU is sent as, and is not mid-PDU for another
+    /// sender. Links are served round robin and each keeps its own order; a
+    /// link without the credits is skipped, not waited for. (With one credit
+    /// checked for a PDU of several packets, the TX loop took the PDU and then
+    /// waited on that link for the rest, which is the stall the per-link
+    /// queues are there to prevent.)
+    fn poll_outbound(&self, cx: &mut Context<'_>) -> Poll<(ConnHandle, Pdu<P::Packet>)> {
+        let mut state = self.state.borrow_mut();
+        let mut connections = self.connections.borrow_mut();
+        let (total, acl_len) = (state.default_link_credits, state.acl_len);
+        // Never more than a link can have at all (0 before the controller is
+        // read): a PDU of more packets than that is sent as credits come back.
+        let need = |len: usize| if acl_len == 0 { 1 } else { len.div_ceil(acl_len).max(1) }.min(total);
+        let live =
+            |s: &ConnectionStorage<P::Packet>| matches!(s.state, ConnectionState::Connecting | ConnectionState::Connected);
+        let ready = |s: &ConnectionStorage<P::Packet>, len: usize| s.link_credits >= need(len) && !s.acl_send_locked;
+
         #[cfg(feature = "security")]
         {
-            if let Ok(smp) = self.smp_outbound.try_receive() {
-                return smp;
+            let mut held = self.smp_held.borrow_mut();
+            if held.is_none() {
+                *held = self.smp_outbound.try_receive().ok();
             }
-            match embassy_futures::select::select(self.smp_outbound.receive(), self.outbound.receive()).await {
-                embassy_futures::select::Either::First(x) | embassy_futures::select::Either::Second(x) => x,
+            if let Some((h, pdu)) = held.as_ref() {
+                // A link that is gone gets its PDU too: the TX loop drops it.
+                if connections
+                    .iter()
+                    .find(|s| s.handle == *h && live(s))
+                    .map_or(true, |s| ready(s, pdu.len()))
+                {
+                    if let Some(smp) = held.take() {
+                        return Poll::Ready(smp);
+                    }
+                }
             }
         }
-        #[cfg(not(feature = "security"))]
-        self.outbound.receive().await
+
+        let n = connections.len();
+        let mut dropped = false;
+        for i in 0..n {
+            let index = (state.tx_next + i) % n;
+            let storage = &mut connections[index];
+            if storage.tx.is_empty() {
+                continue;
+            }
+            if !live(storage) {
+                storage.tx.clear();
+                dropped = true;
+            } else if storage.tx.front().is_some_and(|pdu| ready(storage, pdu.len())) {
+                if let Some(pdu) = storage.tx.pop_front() {
+                    state.tx_next = (index + 1) % n;
+                    self.outbound_waiters.borrow_mut().wake();
+                    return Poll::Ready((storage.handle, pdu));
+                }
+            }
+        }
+        if dropped {
+            self.outbound_waiters.borrow_mut().wake();
+        }
+        state.tx_waker.register(cx.waker());
+        Poll::Pending
     }
 
     pub(crate) fn get_att_mtu_handle(&self, conn: ConnHandle) -> u16 {
@@ -786,7 +1280,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for storage in self.connections.borrow_mut().iter_mut() {
             match storage.state {
                 ConnectionState::Connecting | ConnectionState::Connected if storage.handle == conn => {
-                    storage.att_mtu = NonZeroU16::new(default_att_mtu.min(mtu));
+                    // The ATT_MTU is never below the default of 23, even if the peer sends less.
+                    storage.att_mtu = NonZeroU16::new(default_att_mtu.min(mtu).max(23));
                     return storage.att_mtu();
                 }
                 _ => {}
@@ -803,7 +1298,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             return Err(Error::Disconnected);
         }
         let handle = self.handle(index);
+        // The response's buffer first: with no buffer there is no response,
+        // and the MTU must then stay what the peer still believes it is.
+        let stashed = self.connection_mut(index).mtu_reply.take();
+        let mut packet = stashed.or_else(P::allocate).ok_or(Error::OutOfMemory)?;
         let mtu = self.exchange_att_mtu(handle, mtu);
+        self.diag_links(crate::diag::ev::LINK_AT_MTU_REPLY);
 
         let rsp = att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }));
         let l2cap = L2capHeader {
@@ -811,7 +1311,6 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             length: 3,
         };
 
-        let mut packet = P::allocate().ok_or(Error::OutOfMemory)?;
         let mut w = WriteCursor::new(packet.as_mut());
         w.write_hci(&l2cap)?;
         w.write(rsp)?;
@@ -819,6 +1318,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
         debug!("[link] agreed att MTU of {} for connection {:?}", mtu, handle);
         self.send(index, Pdu::new(packet, len)).await;
+        crate::diag::emit(crate::diag::ev::MTU_REPLY_QUEUED, handle.raw(), mtu as u32);
         Ok(())
     }
 
@@ -890,14 +1390,15 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             .is_some_and(|b| b.is_bonded)
     }
 
+    /// Request encryption with a bonded peer without waiting; returns the address to wait on, or `None` if already encrypted.
     #[cfg(feature = "security")]
-    pub(crate) async fn try_enable_encryption(&self, index: u8) -> Result<(), Error> {
+    pub(crate) fn start_encryption(&self, index: u8) -> Result<Option<Address>, Error> {
         let address = {
             let storage = self.connection(index);
             if storage.state != ConnectionState::Connected {
                 return Err(Error::Disconnected);
             } else if storage.security_level != SecurityLevel::NoEncryption {
-                return Ok(());
+                return Ok(None);
             }
             storage
                 .resolvable_addrs
@@ -909,6 +1410,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         if !self.security_manager.is_pairing_in_progress(address) {
             self.request_security(index, false)?;
         }
+        Ok(Some(address))
+    }
+
+    #[cfg(feature = "security")]
+    pub(crate) async fn try_enable_encryption(&self, index: u8) -> Result<(), Error> {
+        let Some(address) = self.start_encryption(index)? else {
+            return Ok(());
+        };
         match self.security_manager.wait_finished(address).await {
             Ok(()) => Ok(()),
             Err(Error::Busy) => {
@@ -1049,9 +1558,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                                         "SMP command failed ({:?}) — pairing-level failure, host continues",
                                         error
                                     );
-                                    // FW-BLE-SMP-NONFATAL (2): don't keep the
-                                    // poisoned SM (see reset_pairing_sm docs).
-                                    self.security_manager.reset_pairing_sm();
+                                    // FW-BLE-SMP-NONFATAL (2): don't keep this
+                                    // link's poisoned SM (see reset_pairing_sm docs).
+                                    self.security_manager.reset_pairing_sm(storage);
                                 }
                                 _ => {
                                     error!("Failed to handle security manager packet, {:?}", error);
@@ -1080,13 +1589,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             // "BLE runner err — restarting; err=BleHost(InvalidState)").
             if let Err(error) = self.security_manager.handle_hci_event(event, self) {
                 match error {
-                    Error::InvalidState | Error::Security(_) => {
+                    // Disconnected/NotFound: the event is for a link that is
+                    // already gone here (it raced a disconnect).
+                    Error::InvalidState | Error::Security(_) | Error::Disconnected | Error::NotFound => {
                         warn!(
                             "security HCI event failed ({:?}) — connection-level failure, host continues",
                             error
                         );
-                        // FW-BLE-SMP-NONFATAL (2): don't keep the poisoned SM.
-                        self.security_manager.reset_pairing_sm();
+                        // The security manager already dropped that link's SM.
                     }
                     _ => return Err(error),
                 }
@@ -1102,13 +1612,11 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             // request path can error the same way on a churned link.
             if let Err(error) = self.security_manager.handle_hci_le_event(event, self) {
                 match error {
-                    Error::InvalidState | Error::Security(_) => {
+                    Error::InvalidState | Error::Security(_) | Error::Disconnected | Error::NotFound => {
                         warn!(
                             "security HCI LE event failed ({:?}) — connection-level failure, host continues",
                             error
                         );
-                        // FW-BLE-SMP-NONFATAL (2): don't keep the poisoned SM.
-                        self.security_manager.reset_pairing_sm();
                     }
                     _ => return Err(error),
                 }
@@ -1130,8 +1638,6 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     {
         #[cfg(feature = "central")]
         use bt_hci::cmd::le::LeEnableEncryption;
-        // FW-BLE stale-bond fix: NegativeReply stays — the peripheral answers an
-        // LE LTK Request with a negative reply when it holds no key (see below).
         use bt_hci::cmd::le::{LeLongTermKeyRequestNegativeReply, LeLongTermKeyRequestReply};
 
         match _event {
@@ -1156,20 +1662,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                             .command(LeLongTermKeyRequestReply::new(handle, ltk.to_le_bytes()))
                             .await?;
                     } else {
-                        warn!("[host] Long term key request reply failed, no long term key");
-                        // We have an identity for this peer but no matching LTK (stale/lost
-                        // bond). Negative-reply so the controller fails LL encryption
-                        // immediately and the central re-pairs, instead of stalling to the
-                        // ~38 s LMP Response Timeout (HCI 0x22).
-                        let _ = host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
+                        warn!("[host] Long term key request, no long term key");
+                        host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
                     }
                 } else {
-                    warn!("[host] Long term key request reply failed, unknown peer");
-                    // Unknown peer (no stored identity): the central reconnected believing
-                    // it is bonded, but we have no key. Negative-reply so the controller
-                    // does not silently wait for a reply that never comes (~38 s LMP
-                    // Response Timeout → HCI 0x22); the central then re-pairs.
-                    let _ = host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
+                    warn!("[host] Long term key request, unknown peer");
+                    host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
                 }
             }
             crate::security_manager::SecurityEventData::EnableEncryption(handle, bond_info) => {
@@ -1267,6 +1765,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.acl_send_lock_waker.wake();
             }
         }
+        self.state.borrow_mut().tx_waker.wake();
     }
 
     pub(crate) fn return_link_credits(&self, handle: ConnHandle, packets: usize) {
@@ -1274,6 +1773,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             storage.link_credits += packets;
             storage.link_credit_waker.wake();
         }
+        self.state.borrow_mut().tx_waker.wake();
     }
 }
 
@@ -1339,6 +1839,12 @@ pub struct ConnectionStorage<P> {
     pub handle: ConnHandle,
     pub role: LeConnRole,
     pub peer_identity: Identity,
+    /// The advertising set that made this connection, from LE Advertising Set Terminated.
+    #[cfg(feature = "per-connection-address")]
+    pub adv_handle: Option<AdvHandle>,
+    /// That advertising set's own random address: our address on this connection.
+    #[cfg(feature = "per-connection-address")]
+    pub local_address: Option<BdAddr>,
     pub params: ConnParams,
     #[cfg(feature = "subrating")]
     pub subrating_params: Option<SubratingParams>,
@@ -1365,8 +1871,21 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "legacy-pairing")]
     pub encryption_key_len: u8,
     pub l2cap_listening: bool,
+    /// ACL packets received on this link and not yet acknowledged to the
+    /// controller (controller-to-host flow control).
+    #[cfg(feature = "controller-host-flow-control")]
+    pub rx_owed: u16,
     pub events: EventChannel,
     pub reassembly: PacketReassembly<P>,
+    /// The buffer of the peer's ATT MTU request, kept for the response.
+    pub(crate) mtu_reply: Option<P>,
+    /// An ATT MTU request that found the event queue full.
+    pub(crate) mtu_pending: Option<u16>,
+    /// PDUs waiting for the controller, oldest first (see `ConnectionManager::send`).
+    pub(crate) tx: heapless::Deque<Pdu<P>, { config::L2CAP_TX_QUEUE_SIZE }>,
+    /// Disconnects of this link the controller reported as failed (see
+    /// `ConnectionManager::disconnect_failed`).
+    pub(crate) disconnect_retries: u8,
     #[cfg(feature = "gatt")]
     pub gatt: GattChannel<P>,
     #[cfg(feature = "gatt")]
@@ -1461,6 +1980,10 @@ impl<P> ConnectionStorage<P> {
                 #[cfg(feature = "security")]
                 irk: None,
             },
+            #[cfg(feature = "per-connection-address")]
+            adv_handle: None,
+            #[cfg(feature = "per-connection-address")]
+            local_address: None,
             params: ConnParams::new(),
             #[cfg(feature = "subrating")]
             subrating_params: None,
@@ -1483,6 +2006,8 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "legacy-pairing")]
             encryption_key_len: 0,
             l2cap_listening: false,
+            #[cfg(feature = "controller-host-flow-control")]
+            rx_owed: 0,
             events: EventChannel::new(),
             #[cfg(feature = "gatt")]
             gatt: GattChannel::new(),
@@ -1499,6 +2024,10 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "gatt")]
             indication_cfm_waker: WakerRegistration::new(),
             reassembly: PacketReassembly::new(),
+            tx: heapless::Deque::new(),
+            disconnect_retries: 0,
+            mtu_reply: None,
+            mtu_pending: None,
             #[cfg(feature = "security")]
             bondable: false,
             #[cfg(feature = "security")]
@@ -1510,11 +2039,32 @@ impl<P> ConnectionStorage<P> {
 
     pub(crate) fn disconnect(&mut self, reason: Status) {
         self.state = ConnectionState::Disconnected;
+        // `rx_owed` is kept: `poll_rx_credits` hands a dead link's credits back.
+        // The ESP32-S3 controller does not take them back by itself.
         self.reassembly.clear();
+        self.tx.clear();
+        self.disconnect_retries = 0;
+        self.mtu_reply = None;
+        self.mtu_pending = None;
         self.acl_send_locked = false;
         self.link_credit_waker.wake();
         self.acl_send_lock_waker.wake();
+        // A bond made just before the link dropped is still a bond: the
+        // application has to see it to store it, or it is gone at the next
+        // reset while the peer keeps its half.
+        #[cfg(feature = "security")]
+        let mut bonded = None;
+        #[cfg(feature = "security")]
+        while let Ok(event) = self.events.try_receive() {
+            if matches!(event, ConnectionEvent::PairingComplete { bond: Some(_), .. }) {
+                bonded = Some(event);
+            }
+        }
         self.events.clear();
+        #[cfg(feature = "security")]
+        if let Some(event) = bonded.filter(|_| config::CONNECTION_EVENT_QUEUE_SIZE >= 2) {
+            let _ = self.events.try_send(event);
+        }
         let _ = self.events.try_send(ConnectionEvent::Disconnected { reason });
         #[cfg(feature = "gatt")]
         {
@@ -1725,10 +2275,192 @@ pub(crate) mod tests {
         >::new())));
         let mgr = ConnectionManager::new(
             storage,
+            #[cfg(feature = "per-connection-address")]
+            Box::leak(Box::new(RefCell::new([]))),
             #[cfg(feature = "security")]
             bond_storage,
         );
         Box::leak(Box::new(mgr))
+    }
+
+    #[cfg(feature = "att-queued-writes")]
+    #[test]
+    fn queued_write_offset_near_u16_max() {
+        let mut state = PrepareWriteState::new();
+        state.queue(1, u16::MAX, &[1]).unwrap();
+        // The next offset would be 0x10000: it does not match, and it must not overflow.
+        assert!(state.queue(1, u16::MAX, &[2]).is_err());
+        assert!(state.queue(1, 0, &[2]).is_err());
+    }
+
+    #[cfg(feature = "controller-host-flow-control")]
+    #[test]
+    fn rx_credits_follow_live_inbound_packets() {
+        use crate::Packet as _;
+        let mgr = setup();
+        let h = ConnHandle::new(9);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(_conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+
+        // Flow control off: nothing is owed.
+        unwrap!(mgr.received(h));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        mgr.set_rx_flow(true);
+        // Three ACL packets arrive; one PDU (two fragments) is still queued.
+        let mut held = DefaultPacketPool::allocate().unwrap();
+        held.mark_rx();
+        for _ in 0..3 {
+            unwrap!(mgr.received(h));
+        }
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 2)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        // The application consumes it: the last credit goes back.
+        drop(held);
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // A dead link's credits still go back: the controller keeps counting them.
+        unwrap!(mgr.received(h));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        // So does the credit of a packet that arrives for a link already closed.
+        assert!(mgr.received(h).is_err());
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // A return the controller refused stays owed, and goes again behind the next one.
+        mgr.rx_credits_failed(h, 1);
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+        assert!(mgr.received(h).is_err());
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert_eq!(mgr.poll_rx_credits(&mut cx), Poll::Ready((h, 1)));
+        assert!(mgr.poll_rx_credits(&mut cx).is_pending());
+
+        // Dead handles keep their own counts.
+        let (a, b) = (ConnHandle::new(8), ConnHandle::new(9));
+        let mut owed = RxOwed::new();
+        State::owe(&mut owed, a, 1);
+        State::owe(&mut owed, b, 2);
+        State::owe(&mut owed, a, 1);
+        assert_eq!(owed.as_slice(), &[(a, 2), (b, 2)]);
+    }
+
+    #[test]
+    fn credit_starved_link_does_not_stall_other_links() {
+        use embassy_futures::poll_once;
+
+        let mgr = setup();
+        mgr.set_link_credits(1);
+        let (a, b) = (ConnHandle::new(1), ConnHandle::new(2));
+        for (h, addr) in [(a, ADDR_1), (b, ADDR_2)] {
+            unwrap!(mgr.connect(
+                h,
+                Address::new(AddrKind::RANDOM, BdAddr::new(addr)),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            ));
+        }
+        // Link A's only controller credit is in flight: no completed-packets event yet.
+        {
+            let Poll::Ready(Ok(lock)) = mgr.poll_acquire_acl_send_lock(a, None) else {
+                panic!("expected the send lock");
+            };
+            let Poll::Ready(Ok(mut grant)) = lock.poll_request_to_send(1, None) else {
+                panic!("expected a credit");
+            };
+            grant.confirm(1);
+        }
+        let pdu = |len: usize| Pdu::new(DefaultPacketPool::allocate().unwrap(), len);
+        unwrap!(mgr.try_outbound(a, pdu(1)));
+        unwrap!(mgr.try_outbound(b, pdu(2)));
+        unwrap!(mgr.try_outbound(b, pdu(3)));
+
+        // B is served, in its own order, although A's PDU was queued first.
+        for len in [2usize, 3] {
+            let Poll::Ready((h, p)) = poll_once(mgr.outbound()) else {
+                panic!("link B stalled behind link A");
+            };
+            assert_eq!((h, p.len()), (b, len));
+        }
+        assert!(poll_once(mgr.outbound()).is_pending());
+
+        // A's credit comes back: its PDU goes out.
+        unwrap!(mgr.confirm_sent(a, 1));
+        let Poll::Ready((h, p)) = poll_once(mgr.outbound()) else {
+            panic!("link A not resumed");
+        };
+        assert_eq!((h, p.len()), (a, 1));
+
+        // A PDU of two ACL packets waits for two credits, not one: taken with
+        // one, the TX loop would wait on this link for the other.
+        mgr.set_link_credits(2);
+        mgr.set_acl_len(27);
+        {
+            let Poll::Ready(Ok(lock)) = mgr.poll_acquire_acl_send_lock(a, None) else {
+                panic!("expected the send lock");
+            };
+            let Poll::Ready(Ok(mut grant)) = lock.poll_request_to_send(1, None) else {
+                panic!("expected a credit");
+            };
+            grant.confirm(1);
+        }
+        unwrap!(mgr.try_outbound(a, pdu(28)));
+        assert!(poll_once(mgr.outbound()).is_pending());
+        unwrap!(mgr.confirm_sent(a, 1));
+        let Poll::Ready((h, p)) = poll_once(mgr.outbound()) else {
+            panic!("link A not resumed");
+        };
+        assert_eq!((h, p.len()), (a, 28));
+
+        // A link that goes away takes its queue with it.
+        unwrap!(mgr.try_outbound(b, pdu(4)));
+        unwrap!(mgr.disconnected(b, Status::UNSPECIFIED));
+        assert!(poll_once(mgr.outbound()).is_pending());
+    }
+
+    #[test]
+    fn controller_acl_buffers_are_shared_across_links() {
+        // setup() has 3 connection slots.
+        let mgr = setup();
+        assert_eq!(mgr.share_link_credits(12), 4);
+        let a = ConnHandle::new(1);
+        unwrap!(mgr.connect(
+            a,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        assert!(mgr.has_link_credits(a, 4));
+        assert!(!mgr.has_link_credits(a, 5));
+        // Fewer buffers than slots: every link still gets one.
+        assert_eq!(mgr.share_link_credits(2), 1);
+        assert!(mgr.has_link_credits(a, 1) && !mgr.has_link_credits(a, 2));
+    }
+
+    #[test]
+    fn att_mtu_minimum() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(7),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 0), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 1), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 22), 23);
+        assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 23), 23);
+        assert!(mgr.exchange_att_mtu(ConnHandle::new(7), 100) >= 23);
     }
 
     #[test]
@@ -2066,6 +2798,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_link_updates_reach_the_connection() {
+        use embassy_time::Duration;
+
+        use crate::connection::ConnectionEvent;
+
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(4),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams {
+                conn_interval: Duration::from_millis(30),
+                peripheral_latency: 0,
+                supervision_timeout: Duration::from_secs(5),
+            },
+        ));
+        let Poll::Ready(handle) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        unwrap!(mgr.post_handle_event(
+            ConnHandle::new(4),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+        assert!(matches!(
+            block_on(handle.next()),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+
+        unwrap!(mgr.post_handle_event(
+            ConnHandle::new(4),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+        assert!(matches!(
+            block_on(handle.next()),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+        // A failed update leaves the parameters as they were
+        let params = handle.params();
+        assert_eq!(params.conn_interval, Duration::from_millis(30));
+        assert_eq!(params.supervision_timeout, Duration::from_secs(5));
+    }
+
+    #[test]
     fn nonexisting_handle_is_disconnected() {
         let mgr = setup();
 
@@ -2089,6 +2873,139 @@ pub(crate) mod tests {
         handle.disconnect();
 
         assert!(!mgr.is_handle_connected(ConnHandle::new(3)));
+    }
+
+    #[test]
+    fn disconnect_closes_every_slot_with_the_handle_and_unaccepted_links_can_be_closed() {
+        let mgr = setup();
+        let h = ConnHandle::new(4);
+        for addr in [ADDR_1, ADDR_2] {
+            unwrap!(mgr.connect(
+                h,
+                Address::new(AddrKind::RANDOM, BdAddr::new(addr)),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            ));
+        }
+        // Not accepted yet (`Connecting`): a disconnect request still takes.
+        mgr.request_handle_disconnect(h, DisconnectReason::RemoteUserTerminatedConn);
+        assert!(mgr.poll_disconnecting(None).is_ready());
+
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        assert!(mgr
+            .connections
+            .borrow()
+            .iter()
+            .all(|s| s.state == ConnectionState::Disconnected));
+    }
+
+    #[test]
+    fn failed_disconnect_is_retried_a_bounded_number_of_times() {
+        let mgr = setup();
+        let h = ConnHandle::new(4);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        // Not asked for by this host: the link stays up.
+        assert!(mgr.disconnect_failed(h));
+        assert!(mgr.is_handle_connected(h));
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        // No slot has the handle: nothing to keep.
+        assert!(!mgr.disconnect_failed(ConnHandle::new(9)));
+
+        mgr.request_handle_disconnect(h, DisconnectReason::RemoteUserTerminatedConn);
+        for _ in 0..DISCONNECT_RETRY_MAX {
+            let Poll::Ready(request) = mgr.poll_disconnecting(None) else {
+                panic!("expected a disconnect request");
+            };
+            request.confirm(false);
+            assert!(mgr.poll_disconnecting(None).is_pending());
+            // The controller reports the disconnect failed: it is asked again.
+            assert!(mgr.disconnect_failed(h));
+        }
+        let Poll::Ready(request) = mgr.poll_disconnecting(None) else {
+            panic!("expected the last retry");
+        };
+        request.confirm(false);
+        // Out of retries: the caller closes the slot.
+        assert!(!mgr.disconnect_failed(h));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+        // A new link in the slot starts with a fresh count.
+        assert!(mgr.connections.borrow().iter().all(|s| s.disconnect_retries == 0));
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn bond_made_just_before_a_disconnect_is_still_delivered() {
+        use crate::prelude::SecurityLevel;
+        use crate::{BondInformation, LongTermKey};
+
+        let mgr = setup();
+        let h = ConnHandle::new(3);
+        unwrap!(mgr.connect(
+            h,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let bond = BondInformation::new(conn.peer_identity(), LongTermKey::new(3), SecurityLevel::Encrypted, true);
+        unwrap!(mgr.post_handle_event(
+            h,
+            ConnectionEvent::PairingComplete {
+                security_level: SecurityLevel::Encrypted,
+                bond: Some(bond),
+            }
+        ));
+        unwrap!(mgr.disconnected(h, Status::UNSPECIFIED));
+
+        assert!(matches!(
+            block_on(conn.next()),
+            ConnectionEvent::PairingComplete { bond: Some(_), .. }
+        ));
+        assert!(matches!(block_on(conn.next()), ConnectionEvent::Disconnected { .. }));
+    }
+
+    #[test]
+    fn att_mtu_request_survives_a_full_event_queue() {
+        let mgr = setup();
+        let conn = ConnHandle::new(3);
+        unwrap!(mgr.connect(
+            conn,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        let Poll::Ready(handle) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let mut queued = 0;
+        while mgr
+            .post_handle_event(conn, ConnectionEvent::PhyUpdateFailed { status: Status::UNSPECIFIED })
+            .is_ok()
+        {
+            queued += 1;
+        }
+
+        unwrap!(mgr.post_att_mtu_request(conn, 100, DefaultPacketPool::allocate().unwrap()));
+        let ConnectionEvent::RequestAttMtu(req) = block_on(handle.next()) else {
+            panic!("the MTU request was lost");
+        };
+        // The MTU changes only with the response.
+        assert_eq!(handle.att_mtu(), 23);
+        block_on(handle.accept_att_mtu(req)).unwrap();
+        assert_eq!(handle.att_mtu(), 100.min(mgr.default_att_mtu()));
+        let (_, pdu) = block_on(mgr.outbound());
+        assert_eq!(pdu.as_ref()[4], att::ATT_EXCHANGE_MTU_RSP);
+        // Nothing else was displaced.
+        for _ in 0..queued {
+            assert!(matches!(block_on(handle.next()), ConnectionEvent::PhyUpdateFailed { .. }));
+        }
     }
 
     #[test]

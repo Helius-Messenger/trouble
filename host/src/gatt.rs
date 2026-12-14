@@ -51,6 +51,14 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
         /// The RX phy.
         rx_phy: PhyKind,
     },
+    /// A PHY update procedure on this connection failed; the PHYs are unchanged.
+    ///
+    /// For example with [`Status::DIFFERENT_TRANSACTION_COLLISION`] when the peer started
+    /// another link layer procedure at the same time. The update can be requested again.
+    PhyUpdateFailed {
+        /// The reason (status code) the procedure failed.
+        status: Status,
+    },
     /// The phy settings was updated for this connection.
     ConnectionParamsUpdated {
         /// Connection interval.
@@ -59,6 +67,12 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
         peripheral_latency: u16,
         /// Supervision timeout.
         supervision_timeout: Duration,
+    },
+    /// A connection parameters update procedure on this connection failed; the parameters are
+    /// unchanged.
+    ConnectionParamsUpdateFailed {
+        /// The reason (status code) the procedure failed.
+        status: Status,
     },
     /// The subrating was updated for this connection.
     SubratingParamsUpdated {
@@ -245,6 +259,10 @@ impl<'stack, 'server, P: PacketPool> GattConnection<'stack, 'server, P> {
                 ConnectionEvent::RequestConnectionParams(req) => GattConnectionEvent::RequestConnectionParams(req),
                 ConnectionEvent::RequestAttMtu(req) => GattConnectionEvent::RequestAttMtu(req),
                 ConnectionEvent::PhyUpdated { tx_phy, rx_phy } => GattConnectionEvent::PhyUpdated { tx_phy, rx_phy },
+                ConnectionEvent::PhyUpdateFailed { status } => GattConnectionEvent::PhyUpdateFailed { status },
+                ConnectionEvent::ConnectionParamsUpdateFailed { status } => {
+                    GattConnectionEvent::ConnectionParamsUpdateFailed { status }
+                }
                 ConnectionEvent::DataLengthUpdated {
                     max_tx_octets,
                     max_tx_time,
@@ -413,7 +431,6 @@ impl<'stack, P: PacketPool> GattData<'stack, P> {
 }
 
 /// An event returned while processing GATT requests.
-#[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum GattEvent<'stack, 'server, P: PacketPool> {
     /// A characteristic was read.
@@ -424,6 +441,17 @@ pub enum GattEvent<'stack, 'server, P: PacketPool> {
     Other(OtherEvent<'stack, 'server, P>),
     /// A request was made that was not allowed by the permissions of the attribute.
     NotAllowed(NotAllowedEvent<'stack, 'server, P>),
+}
+
+impl<P: PacketPool> core::fmt::Debug for GattEvent<'_, '_, P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Read(event) => f.debug_tuple("Read").field(event).finish(),
+            Self::Write(event) => f.debug_tuple("Write").field(event).finish(),
+            Self::Other(event) => f.debug_tuple("Other").field(event).finish(),
+            Self::NotAllowed(event) => f.debug_tuple("NotAllowed").field(event).finish(),
+        }
+    }
 }
 
 impl<'stack, 'server, P: PacketPool> GattEvent<'stack, 'server, P> {
@@ -438,9 +466,6 @@ impl<'stack, 'server, P: PacketPool> GattEvent<'stack, 'server, P> {
                 #[cfg(feature = "att-queued-writes")]
                 AttReq::PrepareWrite { handle, .. } => server.can_write(&data.connection, *handle),
                 AttReq::Read { handle } | AttReq::ReadBlob { handle, .. } => server.can_read(&data.connection, *handle),
-                AttReq::ReadMultiple { handles } => handles.chunks_exact(2).try_for_each(|handle| {
-                    server.can_read(&data.connection, u16::from_le_bytes(handle.try_into().unwrap()))
-                }),
                 _ => Ok(()),
             },
             _ => Ok(()),
@@ -554,6 +579,9 @@ impl<'stack, P: PacketPool> ReadEvent<'stack, '_, P> {
             AttClient::Request(AttReq::ReadBlob { offset, .. }) => (att::ATT_READ_BLOB_RSP, offset as usize),
             _ => unreachable!(),
         };
+        if offset > data.as_gatt().len() {
+            return self.reject(AttErrorCode::INVALID_OFFSET);
+        }
         self.data.pdu = None;
 
         let mut tx = P::allocate().ok_or(Error::OutOfMemory)?;
@@ -565,7 +593,7 @@ impl<'stack, P: PacketPool> ReadEvent<'stack, '_, P> {
         // packet-pool buffer and then post-hoc truncated, which can split an
         // entry in half and produce a malformed PDU.
         let mtu = self.data.connection.get_att_mtu() as usize;
-        let len = payload.len().saturating_sub(offset).min(mtu - 1);
+        let len = data.as_gatt().len().saturating_sub(offset).min(mtu - 1);
 
         payload.write(rsp)?;
         payload.append(&data.as_gatt()[offset..][..len])?;
@@ -936,6 +964,11 @@ fn process_reject<'stack, P: PacketPool>(
     let Att::Client(att) = att else {
         unreachable!("Expected Att::Client, got {:?}", att)
     };
+    // ATT commands have no response, including when permission is denied
+    // (Core Spec Vol 3, Part F, section 3.4.5.3).
+    if matches!(att, AttClient::Command(_)) {
+        return Ok(Reply::new(connection.clone(), None));
+    }
     // An Execute Write empties the prepare queue regardless of outcome (Core
     // Spec Vol 3, Part F, §3.4.6.3). `process_accept` clears it via the attribute
     // server (`handle_execute_write`), and `accept_unprocessed` clears it too, but
@@ -948,7 +981,6 @@ fn process_reject<'stack, P: PacketPool>(
     }
     let handle = match att {
         AttClient::Request(AttReq::Write { handle, .. }) => handle,
-        AttClient::Command(AttCmd::Write { handle, .. }) => handle,
         AttClient::Request(AttReq::Read { handle }) => handle,
         AttClient::Request(AttReq::ReadBlob { handle, .. }) => handle,
         _ => 0, // As per spec, if the incoming ATT does not have an ATT handle, we should report with handle 0
@@ -1264,13 +1296,24 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                 }
                 AttRsp::ReadByGroupType { mut it } => {
                     let mut end: u16 = start.saturating_sub(1);
+                    // A response without services does not advance: fail instead of
+                    // requesting the same range again.
+                    let mut found = false;
                     while let Some(res) = it.next() {
                         let (handle, data) = res?;
+                        found = true;
+
+                        // The handles come from the peer. A service must not start
+                        // before the requested range or before the end of the last one.
+                        if handle < start || (handle <= end && end >= start) {
+                            return Err(Error::UnexpectedGattResponse.into());
+                        }
 
                         // ReadByGroupType responses have uniform-length attribute
                         // data, so services with a different UUID size are skipped.
                         // Push any gaps onto the pending stack to discover them.
-                        if handle > end + 1 {
+                        // Use u32 so that `end + 1` cannot overflow.
+                        if u32::from(handle) > u32::from(end) + 1 {
                             pending
                                 .push((end + 1, handle - 1))
                                 .map_err(|_| Error::InsufficientSpace)?;
@@ -1278,6 +1321,10 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
 
                         let mut r = ReadCursor::new(data);
                         end = r.read()?;
+                        // A service ends at or after its start.
+                        if end < handle {
+                            return Err(Error::UnexpectedGattResponse.into());
+                        }
                         let uuid = Uuid::try_from(r.remaining())?;
 
                         let svc = ServiceHandle {
@@ -1291,6 +1338,9 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                         if !known.contains(&svc) {
                             known.push(svc).map_err(|_| Error::InsufficientSpace)?;
                         }
+                    }
+                    if !found {
+                        return Err(Error::UnexpectedGattResponse.into());
                     }
                     if end < range_end {
                         pending
@@ -1349,7 +1399,9 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                             known.push(svc).map_err(|_| Error::InsufficientSpace)?;
                         }
                     }
-                    if end == 0xFFFF {
+                    // Stop if the response does not advance (for example an empty
+                    // response), instead of sending the same request again.
+                    if end == 0xFFFF || end < start {
                         break;
                     }
                     start = end + 1;
@@ -1429,10 +1481,10 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
 
         let mut iter = characteristics.iter_mut().peekable();
         while let Some(characteristic) = iter.next() {
-            let end = iter.peek().map(|x| x.handle - 2).unwrap_or(service.end);
+            let end = iter.peek().map(|x| x.handle.saturating_sub(2)).unwrap_or(service.end);
             characteristic.end_handle = end;
             if characteristic.props.has_cccd() {
-                characteristic.cccd_handle = match self.get_characteristic_cccd(characteristic.handle + 1, end).await {
+                characteristic.cccd_handle = match self.get_characteristic_cccd(characteristic.handle, end).await {
                     Ok(handle) => Some(handle),
                     Err(BleHostError::BleHost(Error::NotFound)) => None,
                     Err(err) => return Err(err),
@@ -1507,7 +1559,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                 // If we broke early, the next declaration_handle gives us the end.
                 // If we exhausted the range, use service.end.
                 let cccd_handle: Option<u16> = if props.has_cccd() {
-                    Some(self.get_characteristic_cccd(handle + 1, end).await?)
+                    Some(self.get_characteristic_cccd(handle, end).await?)
                 } else {
                     None
                 };
@@ -1529,7 +1581,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
         start: u16,
         end: u16,
         mut make_req: impl FnMut(u16, u16) -> AttReq<'static>,
-        mut handle_rsp: impl for<'a> FnMut(AttRsp<'a>) -> Result<ControlFlow<R, u16>, Error>,
+        mut handle_rsp: impl for<'a> FnMut(AttRsp<'a>) -> Result<ControlFlow<R, Option<u16>>, Error>,
     ) -> Result<Option<R>, BleHostError<C::Error>> {
         let mut start_handle = start;
         while start_handle <= end {
@@ -1542,7 +1594,11 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                 AttRsp::Error { code, .. } => return Err(Error::Att(code).into()),
                 rsp => match handle_rsp(rsp)? {
                     ControlFlow::Break(val) => return Ok(Some(val)),
-                    ControlFlow::Continue(next) => start_handle = next,
+                    // The range is exhausted after handle 0xFFFF.
+                    ControlFlow::Continue(None) => return Ok(None),
+                    // Stop if the peer does not advance.
+                    ControlFlow::Continue(Some(next)) if next <= start_handle => return Ok(None),
+                    ControlFlow::Continue(Some(next)) => start_handle = next,
                 },
             }
         }
@@ -1570,7 +1626,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                 AttRsp::FindInformation { mut it } => {
                     let mut next_handle = None;
                     while let Some(Ok((handle, uuid))) = it.next() {
-                        next_handle = Some(handle + 1);
+                        next_handle = Some(handle.checked_add(1));
                         if let ControlFlow::Break(val) = callback(handle, uuid) {
                             return Ok(ControlFlow::Break(val));
                         }
@@ -1587,10 +1643,14 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
 
     async fn get_characteristic_cccd(
         &self,
-        char_start_handle: u16,
+        value_handle: u16,
         char_end_handle: u16,
     ) -> Result<u16, BleHostError<C::Error>> {
-        self.find_information(char_start_handle, char_end_handle, |handle, uuid| {
+        // Descriptors start after the value handle.
+        let Some(start) = value_handle.checked_add(1) else {
+            return Err(Error::NotFound.into());
+        };
+        self.find_information(start, char_end_handle, |handle, uuid| {
             if uuid == CLIENT_CHARACTERISTIC_CONFIGURATION.into() {
                 ControlFlow::Break(handle)
             } else {
@@ -1608,7 +1668,9 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
         &self,
         characteristic: &Characteristic<T>,
     ) -> Result<Vec<Descriptor<[u8]>, N>, BleHostError<C::Error>> {
-        let start = characteristic.handle + 1;
+        let Some(start) = characteristic.handle.checked_add(1) else {
+            return Ok(Vec::new());
+        };
         let end = characteristic.end_handle;
         if start > end {
             return Ok(Vec::new());
@@ -1638,7 +1700,9 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
         characteristic: &Characteristic<T>,
         uuid: &Uuid,
     ) -> Result<Descriptor<DT>, BleHostError<C::Error>> {
-        let start = characteristic.handle + 1;
+        let Some(start) = characteristic.handle.checked_add(1) else {
+            return Err(Error::NotFound.into());
+        };
         let end = characteristic.end_handle;
         self.find_information(start, end, |handle, desc_uuid| {
             if desc_uuid == *uuid {
@@ -1680,7 +1744,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
                     let mut next_handle = None;
                     while let Some(res) = it.next() {
                         let (handle, data) = res?;
-                        next_handle = Some(handle + 1);
+                        next_handle = Some(handle.checked_add(1));
                         if let ControlFlow::Break(val) = callback(handle, data) {
                             return Ok(ControlFlow::Break(val));
                         }
@@ -1990,6 +2054,7 @@ mod tests {
     extern crate std;
 
     use core::task::Poll;
+    use std::boxed::Box;
 
     use bt_hci::param::{AddrKind, BdAddr, ConnHandle, LeConnRole};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -2004,6 +2069,190 @@ mod tests {
     use crate::pdu::Pdu;
     use crate::prelude::*;
     use crate::Address;
+
+    type TestClient = GattClient<'static, crate::mock_controller::MockController, DefaultPacketPool, 8>;
+
+    /// Run `test` against a GATT client whose server answers the n-th request with
+    /// `responses[n]` (the last response is repeated). Panics if the client sends
+    /// more than `MAX_REQUESTS` requests, as this means that it does not stop.
+    fn run_client<R>(
+        responses: &[&[u8]],
+        test: impl for<'a> FnOnce(&'a TestClient) -> core::pin::Pin<Box<dyn Future<Output = R> + 'a>>,
+    ) -> R {
+        run_client_counted(responses, test).0
+    }
+
+    /// Like `run_client`, and also returns the number of requests that the client sent.
+    fn run_client_counted<R>(
+        responses: &[&[u8]],
+        test: impl for<'a> FnOnce(&'a TestClient) -> core::pin::Pin<Box<dyn Future<Output = R> + 'a>>,
+    ) -> (R, usize) {
+        use embassy_futures::block_on;
+        use embassy_futures::select::{select, Either};
+
+        const MAX_REQUESTS: usize = 16;
+
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let client: TestClient = GattClient {
+            known_services: RefCell::new(Vec::new()),
+            _phantom: PhantomData,
+            connection: conn,
+            response_channel: Channel::new(),
+            notifications: PubSubChannel::new(),
+        };
+
+        let requests = core::cell::Cell::new(0usize);
+        let server = async {
+            for n in 0..MAX_REQUESTS {
+                let _request = mgr.outbound().await;
+                requests.set(n + 1);
+                let rsp = responses[n.min(responses.len() - 1)];
+                let mut packet = DefaultPacketPool::allocate().unwrap();
+                packet.as_mut()[..rsp.len()].copy_from_slice(rsp);
+                client
+                    .response_channel
+                    .send((ConnHandle::new(0), Pdu::new(packet, rsp.len())))
+                    .await;
+            }
+        };
+        match block_on(select(test(&client), server)) {
+            Either::First(r) => (r, requests.get()),
+            Either::Second(()) => panic!("the client sent more than {MAX_REQUESTS} requests"),
+        }
+    }
+
+    #[test]
+    fn find_information_stops_after_last_handle() {
+        // Information Data for handle 0xFFFF: `handle + 1` must not overflow,
+        // and the range is exhausted: no second request, one callback.
+        let rsp = [att::ATT_FIND_INFORMATION_RSP, 1, 0xFF, 0xFF, 0x02, 0x29];
+        let (found, requests) = run_client_counted(&[&rsp], |c| {
+            Box::pin(async {
+                let mut calls = 0;
+                let res = c
+                    .find_information(1, 0xFFFF, |_, _| {
+                        calls += 1;
+                        ControlFlow::<()>::Continue(())
+                    })
+                    .await;
+                (res, calls)
+            })
+        });
+        assert!(matches!(found.0, Ok(None)));
+        assert_eq!(found.1, 1);
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn read_by_type_stops_after_last_handle() {
+        // Attribute Data for handle 0xFFFF with a one-byte value.
+        let rsp = [att::ATT_READ_BY_TYPE_RSP, 3, 0xFF, 0xFF, 0x01];
+        let (found, requests) = run_client_counted(&[&rsp], |c| {
+            Box::pin(async {
+                let mut calls = 0;
+                let res = c
+                    .read_by_type(1, 0xFFFF, &Uuid::new_short(0x2803), |_, _| {
+                        calls += 1;
+                        ControlFlow::<()>::Continue(())
+                    })
+                    .await;
+                (res, calls)
+            })
+        });
+        assert!(matches!(found.0, Ok(None)));
+        assert_eq!(found.1, 1);
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn descriptors_empty_if_value_handle_is_last() {
+        // Descriptors start at value handle + 1, which does not exist for 0xFFFF.
+        let (res, requests) = run_client_counted(&[&[att::ATT_FIND_INFORMATION_RSP, 1, 0xFF, 0xFF, 0x02, 0x29]], |c| {
+            Box::pin(async {
+                let characteristic: Characteristic<[u8]> = Characteristic {
+                    handle: 0xFFFF,
+                    end_handle: 0xFFFF,
+                    cccd_handle: None,
+                    props: CharacteristicProps::from([CharacteristicProp::Read]),
+                    uuid: Uuid::new_short(0x2A00),
+                    phantom: PhantomData,
+                };
+                let descriptors = c.descriptors::<[u8], 4>(&characteristic).await;
+                let by_uuid = c
+                    .descriptor_by_uuid::<[u8], [u8]>(&characteristic, &Uuid::new_short(0x2902))
+                    .await;
+                (descriptors, by_uuid.is_err())
+            })
+        });
+        assert_eq!(requests, 0);
+        assert!(res.0.unwrap().is_empty());
+        assert!(res.1);
+    }
+
+    #[test]
+    fn find_information_stops_if_response_does_not_advance() {
+        // The server answers a request from handle 10 with handle 3.
+        let rsp = [att::ATT_FIND_INFORMATION_RSP, 1, 0x03, 0x00, 0x02, 0x29];
+        let found = run_client(&[&rsp], |c| {
+            Box::pin(async {
+                c.find_information(10, 0x20, |_, _| ControlFlow::<()>::Continue(()))
+                    .await
+            })
+        });
+        assert!(matches!(found, Ok(None)));
+    }
+
+    #[test]
+    fn services_by_uuid_stops_on_empty_response() {
+        let rsp = [att::ATT_FIND_BY_TYPE_VALUE_RSP];
+        let found = run_client(&[&rsp], |c| {
+            Box::pin(async { c.services_by_uuid(&Uuid::new_short(0x1800)).await })
+        });
+        assert!(found.unwrap().is_empty());
+    }
+
+    #[test]
+    fn services_rejects_invalid_handles() {
+        // Group entries: start handle, end handle, UUID 0x1800.
+        fn rsp(entries: &[(u16, u16)]) -> std::vec::Vec<u8> {
+            let mut v = std::vec![att::ATT_READ_BY_GROUP_TYPE_RSP, 6];
+            for (start, end) in entries {
+                v.extend_from_slice(&start.to_le_bytes());
+                v.extend_from_slice(&end.to_le_bytes());
+                v.extend_from_slice(&0x1800u16.to_le_bytes());
+            }
+            v
+        }
+
+        for entries in [
+            // No service: the same range would be requested again.
+            &[][..],
+            // Service starts before the requested range.
+            &[(0, 5)][..],
+            // Service ends before its start.
+            &[(5, 2)][..],
+            // Service starts before the end of the previous one.
+            &[(1, 10), (5, 12)][..],
+        ] {
+            let rsp = rsp(entries);
+            let res = run_client(&[&rsp], |c| Box::pin(async { c.services().await }));
+            assert!(
+                matches!(res, Err(BleHostError::BleHost(Error::UnexpectedGattResponse))),
+                "{entries:?}"
+            );
+        }
+    }
 
     /// Build a ReadByType ATT request PDU (ATT payload only, no L2CAP header).
     fn build_read_by_type_pdu(start: u16, end: u16, uuid: &Uuid) -> (<DefaultPacketPool as PacketPool>::Packet, usize) {
@@ -2146,6 +2395,61 @@ mod tests {
         );
     }
 
+    /// ATT_READ_MULTIPLE_VARIABLE_REQ is not supported: the reply is always
+    /// `Request Not Supported` with handle 0x0000, whatever the handles are.
+    #[test]
+    fn test_read_multiple_variable_is_not_supported_for_any_handle() {
+        let _ = env_logger::try_init();
+
+        const MAX_ATTRIBUTES: usize = 16;
+        const CONNECTIONS_MAX: usize = 3;
+        let mut table: AttributeTable<'_, NoopRawMutex, MAX_ATTRIBUTES> = AttributeTable::new();
+        let mut storage = [0u8; 1];
+        let characteristic: Characteristic<u8> = table
+            .add_service(Service {
+                uuid: Uuid::new_long([0x44; 16]),
+            })
+            .add_characteristic(
+                Uuid::new_long([0x45; 16]),
+                [CharacteristicProp::Read],
+                0u8,
+                &mut storage[..],
+            )
+            .read_permission(PermissionLevel::EncryptionRequired)
+            .build();
+        let server = AttributeServer::<_, DefaultPacketPool, MAX_ATTRIBUTES, CONNECTIONS_MAX>::new(table);
+
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        // One handle that does not exist, and one that needs encryption (the link is not encrypted).
+        for handles in [[0x00f0u16, 0x00f1], [characteristic.handle, characteristic.handle]] {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[0] = att::ATT_READ_MULTIPLE_REQ;
+            packet.as_mut()[1..3].copy_from_slice(&handles[0].to_le_bytes());
+            packet.as_mut()[3..5].copy_from_slice(&handles[1].to_le_bytes());
+            let pdu = Pdu::new(packet, 5);
+
+            let event = GattEvent::new(GattData::new(pdu, conn.clone()), &server);
+            assert!(matches!(event, GattEvent::Other(_)), "handles must not be checked");
+            let reply = event.accept().unwrap();
+            assert_eq!(
+                reply.att_payload().unwrap(),
+                &[att::ATT_ERROR_RSP, att::ATT_READ_MULTIPLE_REQ, 0, 0, 0x06]
+            );
+            core::mem::forget(reply);
+        }
+    }
+
     #[test]
     fn test_write_command_surfaces_gatt_write_event_without_att_response() {
         let _ = env_logger::try_init();
@@ -2200,6 +2504,106 @@ mod tests {
 
         let stored: u8 = server.table().get(&characteristic).unwrap();
         assert_eq!(stored, payload[0]);
+    }
+
+    enum DeniedWriteHandling {
+        Accept,
+        Reject,
+        Drop,
+    }
+
+    fn check_denied_write(opcode: u8, handling: DeniedWriteHandling) {
+        use embassy_futures::poll_once;
+        const MAX_ATTRIBUTES: usize = 16;
+        const CONNECTIONS_MAX: usize = 3;
+        const WRITE_NOT_PERMITTED_CODE: u8 = 0x03;
+        let mut table: AttributeTable<'_, NoopRawMutex, MAX_ATTRIBUTES> = AttributeTable::new();
+        let mut storage = [0u8; 1];
+        let characteristic: Characteristic<u8> = table
+            .add_service(Service {
+                uuid: Uuid::new_long([0x44; 16]),
+            })
+            .add_characteristic(
+                Uuid::new_long([0x45; 16]),
+                [CharacteristicProp::Read],
+                0u8,
+                &mut storage[..],
+            )
+            .build();
+        let server = AttributeServer::<_, DefaultPacketPool, MAX_ATTRIBUTES, CONNECTIONS_MAX>::new(table);
+        let mgr = setup();
+        assert!(mgr.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let (mut packet, len) = build_write_cmd_pdu(characteristic.handle, &[0x2a]);
+        packet.as_mut()[0] = opcode;
+        let event = GattEvent::new(GattData::new(Pdu::new(packet, len), conn), &server);
+        assert!(matches!(event, GattEvent::NotAllowed(_)));
+        let reply = match handling {
+            DeniedWriteHandling::Accept => Some(event.accept().unwrap()),
+            DeniedWriteHandling::Reject => Some(event.reject(AttErrorCode::WRITE_NOT_PERMITTED).unwrap()),
+            DeniedWriteHandling::Drop => {
+                drop(event);
+                None
+            }
+        };
+        if let Some(reply) = reply {
+            if opcode == att::ATT_WRITE_REQ {
+                reply.try_send().unwrap();
+                let Poll::Ready((conn_handle, pdu)) = poll_once(mgr.outbound()) else {
+                    panic!("expected an ATT error response for the denied request");
+                };
+                assert_eq!(conn_handle, ConnHandle::new(0));
+                let handle = characteristic.handle.to_le_bytes();
+                assert_eq!(
+                    &pdu.as_ref()[4..],
+                    &[
+                        att::ATT_ERROR_RSP,
+                        att::ATT_WRITE_REQ,
+                        handle[0],
+                        handle[1],
+                        WRITE_NOT_PERMITTED_CODE
+                    ]
+                );
+            } else {
+                assert!(
+                    reply.att_payload().is_none(),
+                    "denied command must not send an ATT response"
+                );
+                drop(reply);
+            }
+        }
+        // Commands enqueue nothing; the request's single error response was consumed above.
+        assert!(poll_once(mgr.outbound()).is_pending(), "unexpected ATT response");
+        let stored: u8 = server.table().get(&characteristic).unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn test_denied_write_command_accept_has_no_response() {
+        check_denied_write(att::ATT_WRITE_CMD, DeniedWriteHandling::Accept);
+    }
+
+    #[test]
+    fn test_denied_write_command_reject_has_no_response() {
+        check_denied_write(att::ATT_WRITE_CMD, DeniedWriteHandling::Reject);
+    }
+
+    #[test]
+    fn test_denied_write_command_drop_has_no_response() {
+        check_denied_write(att::ATT_WRITE_CMD, DeniedWriteHandling::Drop);
+    }
+
+    #[test]
+    fn test_denied_write_request_retains_error_response() {
+        check_denied_write(att::ATT_WRITE_REQ, DeniedWriteHandling::Accept);
     }
 
     /// Regression test: a *rejected* Execute Write must empty the prepare queue.
@@ -2271,5 +2675,83 @@ mod tests {
             0,
             "rejected Execute Write must clear the prepare queue",
         );
+    }
+
+    #[test]
+    fn test_accept_unprocessed_read_blob_offset_past_end() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 8> = AttributeTable::new();
+        let handle = table
+            .add_service(Service::new(Uuid::new_short(0x1234)))
+            .add_characteristic_ro::<[u8; 2], _>(Uuid::new_short(0x5678), &[1, 2])
+            .build()
+            .handle;
+        let server = AttributeServer::<_, DefaultPacketPool, 8, 3>::new(table);
+
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let mut packet = DefaultPacketPool::allocate().unwrap();
+        let mut w = WriteCursor::new(packet.as_mut());
+        w.write(Att::Client(AttClient::Request(AttReq::ReadBlob { handle, offset: 3 })))
+            .unwrap();
+        let len = w.len();
+        let pdu = Pdu::new(packet, len);
+        let GattEvent::Read(read) = GattEvent::new(GattData::new(pdu, conn), &server) else {
+            panic!("expected a read event");
+        };
+        let reply = read.accept_unprocessed(&[1u8, 2]).unwrap();
+        let att = reply.att_payload().unwrap();
+        assert_eq!(att[0], att::ATT_ERROR_RSP);
+        assert_eq!(att[4], 0x07); // Invalid Offset
+        core::mem::forget(reply);
+    }
+
+    /// Review G2-I6: with queued writes compiled out, a Prepare Write and an
+    /// Execute Write are answered with Request Not Supported (handle 0), never
+    /// dropped, so a client's long write fails at once instead of timing out.
+    #[cfg(not(feature = "att-queued-writes"))]
+    #[test]
+    fn test_queued_writes_unsupported_answered() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 8> = AttributeTable::new();
+        let handle = table
+            .add_service(Service::new(Uuid::new_short(0x1234)))
+            .add_characteristic_ro::<[u8; 2], _>(Uuid::new_short(0x5678), &[1, 2])
+            .build()
+            .handle;
+        let server = AttributeServer::<_, DefaultPacketPool, 8, 3>::new(table);
+
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let [h0, h1] = handle.to_le_bytes();
+        // Prepare Write (handle, offset 0, 2 bytes), then Execute Write (flags = execute).
+        for req in [&[att::ATT_PREPARE_WRITE_REQ, h0, h1, 0, 0, 9, 9][..], &[att::ATT_EXECUTE_WRITE_REQ, 1]] {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..req.len()].copy_from_slice(req);
+            let pdu = Pdu::new(packet, req.len());
+            let GattEvent::Other(other) = GattEvent::new(GattData::new(pdu, conn.clone()), &server) else {
+                panic!("expected an other event");
+            };
+            let reply = other.accept().unwrap();
+            let att = reply.att_payload().unwrap();
+            assert_eq!(&att[..5], &[att::ATT_ERROR_RSP, req[0], 0, 0, 0x06]);
+            core::mem::forget(reply);
+        }
     }
 }

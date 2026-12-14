@@ -8,6 +8,8 @@ use bt_hci::cmd::le::{
 };
 use bt_hci::cmd::status::ReadRssi;
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
+#[cfg(feature = "per-connection-address")]
+use bt_hci::param::{AdvHandle, BdAddr};
 use bt_hci::param::{
     AllPhys, ConnHandle, DisconnectReason, FilterDuplicates, FrameSpaceInitiator, LeConnRole, PhyKind, PhyMask,
     PhyOptions, SpacingTypes, Status,
@@ -216,6 +218,14 @@ pub enum ConnectionEvent {
         /// The RX phy.
         rx_phy: PhyKind,
     },
+    /// A PHY update procedure on this connection failed; the PHYs are unchanged.
+    ///
+    /// For example with [`Status::DIFFERENT_TRANSACTION_COLLISION`] when the peer started
+    /// another link layer procedure at the same time. The update can be requested again.
+    PhyUpdateFailed {
+        /// The reason (status code) the procedure failed.
+        status: Status,
+    },
     /// The phy settings was updated for this connection.
     ConnectionParamsUpdated {
         /// Connection interval.
@@ -224,6 +234,12 @@ pub enum ConnectionEvent {
         peripheral_latency: u16,
         /// Supervision timeout.
         supervision_timeout: Duration,
+    },
+    /// A connection parameters update procedure on this connection failed; the parameters are
+    /// unchanged.
+    ConnectionParamsUpdateFailed {
+        /// The reason (status code) the procedure failed.
+        status: Status,
     },
     /// The subrating was updated for this connection.
     SubratingParamsUpdated {
@@ -324,6 +340,7 @@ pub enum ConnectionEvent {
 pub struct ConnectionParamsRequest {
     params: RequestedConnParams,
     handle: ConnHandle,
+    identifier: Option<u8>,
     responded: bool,
     #[cfg(feature = "connection-params-update")]
     l2cap: bool,
@@ -333,11 +350,13 @@ impl ConnectionParamsRequest {
     pub(crate) fn new(
         params: RequestedConnParams,
         handle: ConnHandle,
+        identifier: Option<u8>,
         #[cfg(feature = "connection-params-update")] l2cap: bool,
     ) -> Self {
         Self {
             params,
             handle,
+            identifier,
             responded: false,
             #[cfg(feature = "connection-params-update")]
             l2cap,
@@ -381,7 +400,10 @@ impl ConnectionParamsRequest {
         {
             Ok(()) => {
                 let param = ConnParamUpdateRes { result: 0 };
-                stack.host().send_conn_param_update_res(self.handle, &param).await
+                stack
+                    .host()
+                    .send_conn_param_update_res(self.handle, self.identifier, &param)
+                    .await
             }
             Err(BleHostError::BleHost(crate::Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
                 Err(crate::Error::Disconnected.into())
@@ -403,7 +425,10 @@ impl ConnectionParamsRequest {
     {
         self.responded = true;
         let param = ConnParamUpdateRes { result: 1 };
-        stack.host().send_conn_param_update_res(self.handle, &param).await
+        stack
+            .host()
+            .send_conn_param_update_res(self.handle, self.identifier, &param)
+            .await
     }
 }
 
@@ -419,8 +444,8 @@ impl ConnectionParamsRequest {
     ) -> Result<(), BleHostError<C::Error>>
     where
         C: crate::Controller
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestReply>
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestNegativeReply>,
+            + ControllerCmdSync<LeRemoteConnectionParameterRequestReply>
+            + ControllerCmdSync<LeRemoteConnectionParameterRequestNegativeReply>,
     {
         self.responded = true;
 
@@ -438,14 +463,17 @@ impl ConnectionParamsRequest {
                 if self.l2cap {
                     // Use L2CAP signaling to update connection parameters
                     let param = ConnParamUpdateRes { result: 0 };
-                    stack.host().send_conn_param_update_res(self.handle, &param).await
+                    stack
+                        .host()
+                        .send_conn_param_update_res(self.handle, self.identifier, &param)
+                        .await
                 } else {
                     let interval_min: bt_hci::param::Duration<1_250> = bt_hci_duration(params.min_connection_interval);
                     let interval_max: bt_hci::param::Duration<1_250> = bt_hci_duration(params.max_connection_interval);
                     let timeout: bt_hci::param::Duration<10_000> = bt_hci_duration(params.supervision_timeout);
                     stack
                         .host()
-                        .async_command(LeRemoteConnectionParameterRequestReply::new(
+                        .command(LeRemoteConnectionParameterRequestReply::new(
                             self.handle,
                             interval_min,
                             interval_max,
@@ -455,6 +483,7 @@ impl ConnectionParamsRequest {
                             bt_hci_duration(params.max_event_length),
                         ))
                         .await
+                        .map(|_| ())
                 }
             }
             Err(BleHostError::BleHost(crate::Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
@@ -473,20 +502,24 @@ impl ConnectionParamsRequest {
     /// Reject the connection parameters update request
     pub async fn reject<C, P: PacketPool>(mut self, stack: &Stack<'_, C, P>) -> Result<(), BleHostError<C::Error>>
     where
-        C: crate::Controller + ControllerCmdAsync<LeRemoteConnectionParameterRequestNegativeReply>,
+        C: crate::Controller + ControllerCmdSync<LeRemoteConnectionParameterRequestNegativeReply>,
     {
         self.responded = true;
         if self.l2cap {
             let param = ConnParamUpdateRes { result: 1 };
-            stack.host().send_conn_param_update_res(self.handle, &param).await
+            stack
+                .host()
+                .send_conn_param_update_res(self.handle, self.identifier, &param)
+                .await
         } else {
             stack
                 .host()
-                .async_command(LeRemoteConnectionParameterRequestNegativeReply::new(
+                .command(LeRemoteConnectionParameterRequestNegativeReply::new(
                     self.handle,
                     RemoteConnectionParamsRejectReason::UnacceptableConnParameters,
                 ))
                 .await
+                .map(|_| ())
         }
     }
 }
@@ -748,6 +781,18 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         self.manager.peer_identity(self.index)
     }
 
+    /// The extended advertising set that made this connection, if one did.
+    #[cfg(feature = "per-connection-address")]
+    pub fn adv_handle(&self) -> Option<AdvHandle> {
+        self.manager.connection(self.index).adv_handle
+    }
+
+    /// Our address on this connection, if the extended advertising set that made it had its own address.
+    #[cfg(feature = "per-connection-address")]
+    pub fn local_address(&self) -> Option<BdAddr> {
+        self.manager.connection(self.index).local_address
+    }
+
     /// The current connection params
     pub fn params(&self) -> ConnParams {
         self.manager.params(self.index)
@@ -780,6 +825,12 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     #[cfg(feature = "security")]
     pub(crate) async fn try_enable_encryption(&self) -> Result<(), Error> {
         self.manager.try_enable_encryption(self.index).await
+    }
+
+    /// Request encryption with a bonded peer if not yet established, without waiting for it.
+    #[cfg(feature = "security")]
+    pub(crate) fn start_encryption(&self) -> Result<(), Error> {
+        self.manager.start_encryption(self.index).map(|_| ())
     }
 
     /// Get the encrypted state of the connection
@@ -1036,14 +1087,14 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         spacing_types: SpacingTypes,
     ) -> Result<(), BleHostError<T::Error>>
     where
-        T: ControllerCmdSync<LeFrameSpaceUpdate>,
+        T: ControllerCmdAsync<LeFrameSpaceUpdate>,
     {
         let handle = self.handle();
         let frame_space_min_dur = bt_hci_duration(frame_space_min);
         let frame_space_max_dur = bt_hci_duration(frame_space_max);
         match stack
             .host()
-            .command(LeFrameSpaceUpdate::new(
+            .async_command(LeFrameSpaceUpdate::new(
                 handle,
                 frame_space_min_dur,
                 frame_space_max_dur,

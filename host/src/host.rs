@@ -19,8 +19,8 @@ use bt_hci::cmd::le::LeSetHostFeature;
 use bt_hci::cmd::le::LeSetHostFeatureV2;
 #[cfg(feature = "security")]
 use bt_hci::cmd::le::{
-    LeAddDeviceToResolvingList, LeClearResolvingList, LeRand, LeRemoveDeviceFromResolvingList,
-    LeSetAddrResolutionEnable, LeSetPrivacyMode, LeSetResolvablePrivateAddrTimeout,
+    LeAddDeviceToResolvingList, LeClearResolvingList, LeRemoveDeviceFromResolvingList, LeSetAddrResolutionEnable,
+    LeSetPrivacyMode, LeSetResolvablePrivateAddrTimeout,
 };
 use bt_hci::cmd::le::{
     LeConnUpdate, LeCreateConnCancel, LeReadBufferSize, LeReadFilterAcceptListSize, LeSetAdvEnable, LeSetEventMask,
@@ -46,7 +46,7 @@ use bt_hci::event::le::{
 #[cfg(feature = "iso")]
 use bt_hci::event::le::{LeCisEstablished, LeCisRequest};
 use bt_hci::event::{DisconnectionComplete, EventKind, NumberOfCompletedPackets, Vendor};
-#[cfg(feature = "security")]
+#[cfg(any(feature = "security", feature = "per-connection-address"))]
 use bt_hci::param::BdAddr;
 #[cfg(feature = "scan")]
 use bt_hci::param::FilterDuplicates;
@@ -78,7 +78,7 @@ use crate::connection_manager::ResolvablePrivateAddrs;
 use crate::connection_manager::{AclSendLock, ConnectionManager, ConnectionStorage};
 use crate::cursor::WriteCursor;
 use crate::pdu::Pdu;
-use crate::prelude::{AttMtuRequest, ConnectionParamsRequest, RequestedConnParams};
+use crate::prelude::{ConnectionParamsRequest, RequestedConnParams};
 #[cfg(feature = "security")]
 use crate::security_manager::SecurityEventData;
 use crate::types::l2cap::{
@@ -169,6 +169,8 @@ impl<'d, P: PacketPool> HostState<'d, P> {
             metrics: RefCell::new(HostMetrics::default()),
             connections: ConnectionManager::new(
                 connections,
+                #[cfg(feature = "per-connection-address")]
+                advertise_handles,
                 #[cfg(feature = "security")]
                 bond_storage,
             ),
@@ -221,7 +223,8 @@ pub(crate) struct InitialState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AdvHandleState {
     None,
-    Advertising(AdvHandle),
+    /// The handle, and the set's own random address if it has one.
+    Advertising(AdvHandle, #[cfg(feature = "per-connection-address")] Option<BdAddr>),
     Terminated(AdvHandle),
 }
 
@@ -249,13 +252,31 @@ impl<'d> AdvState<'d> {
     pub(crate) fn terminate(&self, handle: AdvHandle) {
         for entry in self.handles.borrow_mut().iter_mut() {
             match entry {
-                AdvHandleState::Advertising(h) if *h == handle => {
+                AdvHandleState::Advertising(h, ..) if *h == handle => {
                     *entry = AdvHandleState::Terminated(handle);
                 }
                 _ => {}
             }
         }
         self.waker.borrow_mut().wake();
+    }
+
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn set_address(&self, handle: AdvHandle, addr: Option<BdAddr>) {
+        for entry in self.handles.borrow_mut().iter_mut() {
+            match entry {
+                AdvHandleState::Advertising(h, a) if *h == handle => *a = addr,
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn address_of(&self, handle: AdvHandle) -> Option<BdAddr> {
+        self.handles.borrow().iter().find_map(|entry| match entry {
+            AdvHandleState::Advertising(h, a) if *h == handle => *a,
+            _ => None,
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -270,7 +291,11 @@ impl<'d> AdvState<'d> {
         }
 
         for (idx, entry) in sets.iter().enumerate() {
-            handles[idx] = AdvHandleState::Advertising(entry.adv_handle);
+            handles[idx] = AdvHandleState::Advertising(
+                entry.adv_handle,
+                #[cfg(feature = "per-connection-address")]
+                None,
+            );
         }
     }
 
@@ -490,9 +515,34 @@ where
             && self.state.advertise_command_state.is_idle()
             && self.state.scan_command_state.is_idle())
         {
+            // `poll_cancelled` took this update when all states were idle, but a procedure can
+            // become active before we get the gate (for example, a new `advertise()` that held
+            // the gate while it waited for the cancel of the previous advertising). Keep the
+            // update for a later sync: `push` merges it with a newer update into a full sync.
+            self.state.resolving_list_state.borrow_mut().push(update);
             return Ok(());
         }
 
+        self.sync_resolving_list_unchecked(update).await
+    }
+
+    /// Sync the controller's resolving list, without the check that no procedure is active.
+    ///
+    /// The runner uses it for the start-up full sync. An early `advertise()` (or scan, or connect)
+    /// makes its command state active before it waits for the host to be initialized, so the check
+    /// in `sync_resolving_list` would skip that sync. The caller must make sure that no advertising,
+    /// scanning or connect command can reach the controller during the sync (Bluetooth Core
+    /// Vol 4, Part E, §7.8.38, §7.8.40, §7.8.44, §7.8.77).
+    #[cfg(feature = "security")]
+    async fn sync_resolving_list_unchecked(&self, update: ResolvingListUpdate) -> Result<(), BleHostError<T::Error>>
+    where
+        T: ControllerCmdSync<LeClearResolvingList>
+            + ControllerCmdSync<LeSetAddrResolutionEnable>
+            + ControllerCmdSync<LeRemoveDeviceFromResolvingList>
+            + ControllerCmdSync<LeAddDeviceToResolvingList>
+            + ControllerCmdSync<LeSetPrivacyMode>,
+        T::Error: crate::fmt::Format,
+    {
         let local_irk = self.state.connections.security_manager.get_local_irk();
         let local_irk_bytes = local_irk.map(|k| k.to_le_bytes()).unwrap_or_default();
 
@@ -666,8 +716,14 @@ where
         peer_addr: Address,
         role: LeConnRole,
         params: ConnParams,
-        #[cfg(feature = "security")] resolvable_addrs: ResolvablePrivateAddrs,
+        #[cfg(feature = "security")] mut resolvable_addrs: ResolvablePrivateAddrs,
     ) -> bool {
+        // The controller only reports a local RPA it generated itself. Otherwise it used the
+        // random address, which under privacy is the RPA generated by the host.
+        #[cfg(feature = "security")]
+        if resolvable_addrs.local.is_none() && self.own_addr_kind() == AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM {
+            resolvable_addrs.local = self.state.connections.security_manager.get_local_rpa();
+        }
         match status.to_result() {
             Ok(_) => {
                 if let Err(err) = self.state.connections.connect_with_rpas(
@@ -711,7 +767,91 @@ where
         true
     }
 
-    fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
+    /// A pool packet for inbound ACL data, counted by the pool so that
+    /// controller-to-host flow control knows when it is free again.
+    fn allocate_rx() -> Option<P::Packet> {
+        let mut packet = P::allocate()?;
+        crate::Packet::mark_rx(&mut packet);
+        Some(packet)
+    }
+
+    /// An inbound ATT PDU found its link's GATT queue full (`handle_acl`
+    /// left it with the connection manager): hold the RX loop back until the
+    /// link's task has taken a PDU, then queue it. While this loop does not
+    /// read, the controller's own buffers fill and its link layer slows the
+    /// peer down, so a client that writes faster than its task reads loses
+    /// nothing. Controller-to-host flow control (where the controller has it)
+    /// already keeps the queue from filling; this is what a controller
+    /// without it gets.
+    ///
+    /// The wait is bounded by [`ATT_RX_BACKPRESSURE`], because this is the
+    /// one loop that also reads the controller's events, completed-packets
+    /// among them: a task that is itself waiting for TX credits can never
+    /// make room, and every other link waits with it.
+    #[cfg(feature = "gatt")]
+    async fn att_backpressure(&self) {
+        let conns = &self.state.connections;
+        let Some((handle, pdu)) = conns.take_held_gatt() else {
+            return;
+        };
+        let _ = embassy_time::with_timeout(ATT_RX_BACKPRESSURE, poll_fn(|cx| conns.poll_gatt_ready(handle, cx))).await;
+        // `Err`: the link went away meanwhile, and its PDU with it.
+        if let Ok(Some(pdu)) = conns.post_gatt(handle, pdu) {
+            self.att_queue_full(handle, pdu);
+        }
+    }
+
+    /// The link's GATT task did not take its inbound PDUs within
+    /// [`ATT_RX_BACKPRESSURE`] and its queue is still full. A request is
+    /// answered "insufficient resources" so the client sees a failure it can
+    /// retry, not silence followed by its 30 s transaction timeout. A command
+    /// (write without response) has no reply: dropping it leaves a hole in
+    /// whatever stream it belonged to that neither side can see, so its link
+    /// is closed, which both sides do see.
+    #[cfg(feature = "gatt")]
+    fn att_queue_full(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
+        let data = pdu.as_ref();
+        let opcode = data[0];
+        crate::diag::emit(crate::diag::ev::ATT_RX_DROPPED, handle.raw(), opcode as u32);
+        if att::decode_error_code(opcode).is_none() {
+            warn!(
+                "[host] gatt queue full on {:?}: ATT command {:x} dropped, disconnecting",
+                handle, opcode
+            );
+            self.state
+                .connections
+                .request_handle_disconnect(handle, DisconnectReason::RemoteDeviceTerminatedConnLowResources);
+            return;
+        }
+        // The requests that name one attribute carry its handle first.
+        let attribute = match (opcode, data.get(1..3)) {
+            (att::ATT_READ_REQ | att::ATT_READ_BLOB_REQ | att::ATT_WRITE_REQ | att::ATT_PREPARE_WRITE_REQ, Some(h)) => {
+                u16::from_le_bytes([h[0], h[1]])
+            }
+            _ => 0,
+        };
+        warn!("[host] gatt queue full on {:?}: ATT request {:x} refused", handle, opcode);
+        let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
+            request: opcode,
+            handle: attribute,
+            code: att::AttErrorCode::INSUFFICIENT_RESOURCES,
+        }));
+        let l2cap = L2capHeader {
+            channel: L2CAP_CID_ATT,
+            length: rsp.size() as u16,
+        };
+        // The request's own buffer carries the reply: none to allocate.
+        let mut packet = pdu.into_inner();
+        let mut w = WriteCursor::new(packet.as_mut());
+        if w.write_hci(&l2cap).is_ok() && w.write(rsp).is_ok() {
+            let len = w.len();
+            if self.state.connections.try_outbound(handle, Pdu::new(packet, len)).is_err() {
+                warn!("[host] no room for the ATT error reply to {:?}", handle);
+            }
+        }
+    }
+
+    pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
         let (header, pdu) = match acl.boundary_flag() {
@@ -761,10 +901,10 @@ where
                             .reassembly(acl.handle(), |p| {
                                 let r = if !p.in_progress() {
                                     // Init the new assembly assuming the length of the SDU.
-                                    let (first, payload) = data.split_at(2);
+                                    let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
-                                    let Some(packet) = P::allocate() else {
+                                    let Some(packet) = Self::allocate_rx() else {
                                         warn!("[host] no memory for packets on channel {}", header.channel);
                                         return Err(Error::OutOfMemory);
                                     };
@@ -789,7 +929,7 @@ where
                         self.state.channels.check_pdu_len(header.channel, header.length)?;
                     }
 
-                    let Some(packet) = P::allocate() else {
+                    let Some(packet) = Self::allocate_rx() else {
                         warn!("[host] no memory for packets on channel {}", header.channel);
                         return Err(Error::OutOfMemory);
                     };
@@ -820,10 +960,10 @@ where
                             .connections
                             .reassembly(acl.handle(), |p| {
                                 if !p.in_progress() {
-                                    let (first, payload) = data.split_at(2);
+                                    let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
-                                    let Some(packet) = P::allocate() else {
+                                    let Some(packet) = Self::allocate_rx() else {
                                         warn!("[host] no memory for packets on channel {}", header.channel);
                                         return Err(Error::OutOfMemory);
                                     };
@@ -849,7 +989,7 @@ where
                             self.state.channels.check_pdu_len(header.channel, header.length)?;
                         }
 
-                        let Some(packet) = P::allocate() else {
+                        let Some(packet) = Self::allocate_rx() else {
                             warn!("[host] no memory for packets on channel {}", header.channel);
                             return Err(Error::OutOfMemory);
                         };
@@ -897,11 +1037,10 @@ where
                 // gatt to be enabled.
                 let a = att::Att::decode(pdu.as_ref());
                 if let Ok(att::Att::Client(AttClient::Request(att::AttReq::ExchangeMtu { mtu }))) = a {
-                    let req = AttMtuRequest::new(acl.handle(), mtu);
                     if let Err(e) = self
                         .state
                         .connections
-                        .post_handle_event(acl.handle(), ConnectionEvent::RequestAttMtu(req))
+                        .post_att_mtu_request(acl.handle(), mtu, pdu.into_inner())
                     {
                         warn!("[host] failed to post RequestAttMtu event: {:?}", e);
                     }
@@ -917,7 +1056,10 @@ where
                             self.state.connections.signal_indication_confirmation(acl.handle());
                         }
                         Ok(att::Att::Client(_)) => {
-                            self.state.connections.post_gatt(acl.handle(), pdu)?;
+                            // Full queue: the RX loop waits for room (`att_backpressure`).
+                            if let Some(pdu) = self.state.connections.post_gatt(acl.handle(), pdu)? {
+                                self.state.connections.hold_gatt(acl.handle(), pdu);
+                            }
                         }
                         Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
                             // Per BLE spec, ATT_HANDLE_VALUE_CFM must always be sent in response
@@ -944,13 +1086,16 @@ where
                         }
                         Err(e) => {
                             warn!("Error decoding attribute payload: {:?}", e);
-                            let opcode = pdu.as_ref()[0];
-                            // Bit 6 = Command Flag. Only send error responses for requests (flag=0)
-                            if opcode & 0x40 == 0 {
+                            // An empty PDU has no opcode: ignore it.
+                            let Some(&opcode) = pdu.as_ref().first() else {
+                                return Ok(());
+                            };
+                            // Answer only requests; see `decode_error_code`.
+                            if let Some(code) = att::decode_error_code(opcode) {
                                 let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
                                     request: opcode,
                                     handle: 0,
-                                    code: att::AttErrorCode::REQUEST_NOT_SUPPORTED,
+                                    code,
                                 }));
                                 let l2cap = L2capHeader {
                                     channel: L2CAP_CID_ATT,
@@ -1154,11 +1299,12 @@ where
     pub(crate) async fn send_conn_param_update_res(
         &self,
         handle: ConnHandle,
+        identifier: Option<u8>,
         param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
         self.state
             .channels
-            .send_conn_param_update_res(handle, self, param)
+            .send_conn_param_update_res(handle, self, identifier, param)
             .await
     }
 
@@ -1253,7 +1399,7 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
     /// Run the host.
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1284,7 +1430,7 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
     /// Run the host with a vendor event handler for custom events.
     pub async fn run_with_handler<E: EventHandler>(&mut self, event_handler: &E) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1333,7 +1479,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
     /// Run the receive loop that polls the controller for events.
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>,
+        C: ControllerCmdAsync<Disconnect>,
     {
         let dummy = DummyHandler;
         self.run_with_handler(&dummy).await
@@ -1343,7 +1489,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
     /// vendor events to the provided closure.
     pub async fn run_with_handler<E: EventHandler>(&mut self, event_handler: &E) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>,
+        C: ControllerCmdAsync<Disconnect>,
     {
         let host = &self.host;
         // use embassy_time::Instant;
@@ -1361,7 +1507,10 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
             //        trace!("[host] polling took {} ms", (polled - started).as_millis());
             match result {
                 Ok(ControllerToHostPacket::Acl(acl)) => match host.handle_acl(acl, event_handler) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        #[cfg(feature = "gatt")]
+                        host.att_backpressure().await;
+                    }
                     Err(e) => {
                         warn!(
                             "[host] encountered error processing ACL data for {:?}: {:?}",
@@ -1376,6 +1525,19 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 host.state.connections.request_handle_disconnect(
                                     acl.handle(),
                                     DisconnectReason::RemoteUserTerminatedConn,
+                                );
+                            }
+                            // No pool packet (or no queue room) for something this
+                            // link sent: the PDU is gone, and its sender cannot
+                            // know. An ATT request or SMP PDU lost this way stalls
+                            // the peer for 30 s before it drops the link itself, a
+                            // lost write leaves a hole in a stream. Close the link
+                            // now, on the record, instead.
+                            Error::OutOfMemory => {
+                                crate::diag::emit(crate::diag::ev::RX_NO_MEMORY, acl.handle().raw(), 0);
+                                host.state.connections.request_handle_disconnect(
+                                    acl.handle(),
+                                    DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                 );
                             }
                             _ => {}
@@ -1408,7 +1570,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                         ResolvablePrivateAddrs::none(),
                                     ) {
                                         let _ = host
-                                            .command(Disconnect::new(
+                                            .async_command(Disconnect::new(
                                                 e.handle,
                                                 DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                             ))
@@ -1437,7 +1599,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                         },
                                     ) {
                                         let _ = host
-                                            .command(Disconnect::new(
+                                            .async_command(Disconnect::new(
                                                 e.handle,
                                                 DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                             ))
@@ -1451,6 +1613,14 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 }
                                 LeEventKind::LeAdvertisingSetTerminated => {
                                     let set = unwrap!(LeAdvertisingSetTerminated::from_hci_bytes_complete(event.data));
+                                    #[cfg(feature = "per-connection-address")]
+                                    if set.status.to_result().is_ok() {
+                                        host.state.connections.set_adv_source(
+                                            set.handle,
+                                            set.adv_handle,
+                                            host.state.advertise_state.address_of(set.adv_handle),
+                                        );
+                                    }
                                     host.state.advertise_state.terminate(set.adv_handle);
                                 }
                                 LeEventKind::LeExtendedAdvertisingReport => {
@@ -1475,15 +1645,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                     let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(event.data));
                                     if let Err(e) = event.status.to_result() {
                                         warn!("[host] error updating phy for {:?}: {:?}", event.handle, e);
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::PhyUpdated {
-                                                tx_phy: event.tx_phy,
-                                                rx_phy: event.rx_phy,
-                                            },
-                                        );
                                     }
+                                    let _ = host
+                                        .state
+                                        .connections
+                                        .post_handle_event(event.handle, phy_update_event(&event));
                                 }
                                 LeEventKind::LeConnectionUpdateComplete => {
                                     let event =
@@ -1493,18 +1659,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                             "[host] error updating connection parameters for {:?}: {:?}",
                                             event.handle, e
                                         );
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::ConnectionParamsUpdated {
-                                                conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
-                                                peripheral_latency: event.peripheral_latency,
-                                                supervision_timeout: Duration::from_micros(
-                                                    event.supervision_timeout.as_micros(),
-                                                ),
-                                            },
-                                        );
                                     }
+                                    let _ = host
+                                        .state
+                                        .connections
+                                        .post_handle_event(event.handle, connection_update_event(&event));
                                 }
                                 LeEventKind::LeDataLengthChange => {
                                     let event = unwrap!(LeDataLengthChange::from_hci_bytes_complete(event.data));
@@ -1590,6 +1749,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                             ..Default::default()
                                         },
                                         event.handle,
+                                        None,
                                         #[cfg(feature = "connection-params-update")]
                                         false,
                                     );
@@ -1616,6 +1776,14 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                         EventKind::DisconnectionComplete => {
                             let e = unwrap!(DisconnectionComplete::from_hci_bytes_complete(event.data));
                             let handle = e.handle;
+                            if e.status.to_result().is_err() && host.state.connections.disconnect_failed(handle) {
+                                warn!(
+                                    "[host] disconnect of handle {} failed, status: {:?}; the link is still up",
+                                    handle.raw(),
+                                    e.status
+                                );
+                                continue;
+                            }
                             let reason = if let Err(e) = e.status.to_result() {
                                 info!("[host] disconnection event on handle {}, status: {:?}", handle.raw(), e);
                                 None
@@ -1631,6 +1799,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 None
                             }
                             .unwrap_or(Status::UNSPECIFIED);
+                            host.state.connections.diag_links(crate::diag::ev::LINK_AT_DISCONNECT);
                             let _ = host.state.connections.disconnected(handle, reason);
                             let _ = host.state.channels.disconnected(handle);
                             let mut m = host.state.metrics.borrow_mut();
@@ -1694,7 +1863,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
     /// Run the control loop for the host
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1720,16 +1889,6 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
     {
         let host = &self.host;
         Reset::new().exec(host.controller).await?;
-
-        #[cfg(feature = "security")]
-        {
-            let mut seed = [0u8; 32];
-            for chunk in seed.chunks_mut(8) {
-                let bytes: [u8; 8] = LeRand::new().exec(host.controller).await?;
-                chunk.copy_from_slice(&bytes);
-            }
-            host.state.connections.security_manager.set_random_generator_seed(seed);
-        }
 
         {
             let addr = host.state.address.map(|a| a.addr);
@@ -1802,8 +1961,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // create or accept a CIS.
         #[cfg(feature = "iso")]
         {
-            const LE_FEATURE_CIS_HOST: u8 = 32;
-            if let Err(e) = LeSetHostFeature::new(LE_FEATURE_CIS_HOST, 1)
+            if let Err(e) = LeSetHostFeature::new(bt_hci::param::LeHostFeature::CONN_ISO_STREAM, true)
                 .exec(host.controller)
                 .await
             {
@@ -1820,8 +1978,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // start the Connection Subrate Update procedure on us.
         #[cfg(feature = "subrating")]
         {
-            const LE_FEATURE_CONN_SUBRATING_HOST: u8 = 38;
-            if let Err(e) = LeSetHostFeature::new(LE_FEATURE_CONN_SUBRATING_HOST, 1)
+            if let Err(e) = LeSetHostFeature::new(bt_hci::param::LeHostFeature::CONN_SUBRATING, true)
                 .exec(host.controller)
                 .await
             {
@@ -1838,8 +1995,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // start the Connection Rate Change procedure on us.
         #[cfg(feature = "shorter-connection-intervals")]
         {
-            const LE_FEATURE_SHORTER_CONNECTION_INTERVALS_HOST: u16 = 73;
-            if let Err(e) = LeSetHostFeatureV2::new(LE_FEATURE_SHORTER_CONNECTION_INTERVALS_HOST, 1)
+            if let Err(e) = LeSetHostFeatureV2::new(bt_hci::param::LeHostFeatureV2::SHORTER_CONNECTION_INTERVALS, true)
                 .exec(host.controller)
                 .await
             {
@@ -1863,13 +2019,24 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
 
         let ret = LeReadBufferSize::new().exec(host.controller).await?;
         info!(
-            "[host] setting txq to {}, fragmenting at {}",
+            "[host] controller ACL buffers {}, fragmenting at {}",
             ret.total_num_le_acl_data_packets as usize, ret.le_acl_data_packet_length as usize
         );
+        crate::diag::emit(
+            crate::diag::ev::LE_BUFFER_SIZE,
+            ret.le_acl_data_packet_length,
+            ret.total_num_le_acl_data_packets as u32,
+        );
+        // Each link gets its share of the controller's (shared) buffer count.
+        let acl_share = host
+            .state
+            .connections
+            .share_link_credits(ret.total_num_le_acl_data_packets as usize);
         host.state
             .connections
-            .set_link_credits(ret.total_num_le_acl_data_packets as usize);
+            .set_acl_len(ret.le_acl_data_packet_length as usize);
 
+        #[cfg(not(feature = "controller-host-flow-control"))]
         {
             const ACL_LEN: u16 = 255;
             const ACL_N: u16 = 1;
@@ -1882,23 +2049,52 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             }
         }
 
-        /*
-                #[cfg(feature = "controller-host-flow-control")]
-                {
-                    info!("[host] enabling flow control");
-                    SetControllerToHostFlowControl::new(ControllerToHostFlowControl::AclOnSyncOff)
-                        .exec(&host.controller)
-                        .await?;
-                }
-        */
+        // Controller-to-host flow control: tell the controller how many inbound
+        // ACL packets the host can hold (half the pool, the rest stays for TX)
+        // and make it wait for Host Number Of Completed Packets. Left off when
+        // the pool cannot count inbound packets or the controller refuses.
+        #[cfg(feature = "controller-host-flow-control")]
+        if P::rx_alive().is_some() {
+            const ACL_LEN: u16 = 255;
+            // Not capped at one link's GATT queue: the count is of ALL inbound
+            // packets the host holds, so with that cap one link whose task is
+            // stuck held every credit and no other link received anything,
+            // with no bound. A link that fills its queue is held back by the
+            // RX loop instead (`att_backpressure`), for a bounded time.
+            let acl_n = (P::capacity() / 2).max(1) as u16;
+            let sized = HostBufferSize::new(ACL_LEN, 0, acl_n, 0)
+                .exec(host.controller)
+                .await
+                .is_ok();
+            let on = sized
+                && SetControllerToHostFlowControl::new(bt_hci::param::ControllerToHostFlowControl::AclOnSyncOff)
+                    .exec(host.controller)
+                    .await
+                    .is_ok();
+            host.state.connections.set_rx_flow(on);
+            if on {
+                info!(
+                    "[host] controller-to-host flow control on ({} packets of size {})",
+                    acl_n, ACL_LEN
+                );
+            } else {
+                warn!(
+                    "[host] controller-to-host flow control refused (buffer size ok = {}), left off",
+                    sized
+                );
+            }
+        }
 
-        let _ = host.state.initialized.init(InitialState {
+        // Mark the host as initialized only after the privacy setup below. The start-up resolving
+        // list sync does not check that advertising, scanning and connecting are idle. This is safe
+        // only because the commands of these procedures wait for this mark, so none of them can
+        // reach the controller during the sync.
+        let initial_state = InitialState {
             acl_max: ret.le_acl_data_packet_length as usize,
-            acl_total: ret.total_num_le_acl_data_packets as usize,
-        });
-        info!("[host] initialized");
+            acl_total: acl_share,
+        };
 
-        let device_address = host.command(ReadBdAddr::new()).await?;
+        let device_address = ReadBdAddr::new().exec(host.controller).await?;
         if *device_address.raw() != [0, 0, 0, 0, 0, 0] {
             let device_address = Address::new(AddrKind::PUBLIC, device_address);
             info!("[host] Device Address {}", device_address);
@@ -1925,12 +2121,21 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "security")]
         if host.is_privacy_enabled() {
             host.state.resolving_list_state.borrow_mut().clear();
-            host.sync_resolving_list(ResolvingListUpdate::FullSync).await?;
+            host.sync_resolving_list_unchecked(ResolvingListUpdate::FullSync)
+                .await?;
             info!("[host] privacy initialized");
         }
 
+        let _ = host.state.initialized.init(initial_state);
+        info!("[host] initialized");
+
         loop {
-            match select5(
+            #[cfg(feature = "controller-host-flow-control")]
+            let rx_credits = poll_fn(|cx| host.state.connections.poll_rx_credits(cx));
+            #[cfg(not(feature = "controller-host-flow-control"))]
+            let rx_credits = core::future::pending::<(ConnHandle, u16)>();
+            let event = match embassy_futures::select::select(
+                select5(
                 poll_fn(|cx| host.state.connections.poll_disconnecting(Some(cx))),
                 poll_fn(|cx| host.state.channels.poll_disconnecting(Some(cx))),
                 poll_fn(|cx| host.poll_cancelled(cx)),
@@ -1950,12 +2155,42 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 {
                     core::future::pending::<()>()
                 },
+                ),
+                rx_credits,
             )
             .await
             {
+                embassy_futures::select::Either::First(event) => event,
+                embassy_futures::select::Either::Second((handle, n)) => {
+                    // No Command Complete follows on success; the controller
+                    // adapter has to complete the command itself.
+                    let done = [bt_hci::param::ConnHandleCompletedPackets::new(handle, n)];
+                    if HostNumberOfCompletedPackets::new(&done)
+                        .exec(host.controller)
+                        .await
+                        .is_err()
+                    {
+                        warn!("[host] returning {} rx credit(s) failed, will retry", n);
+                        #[cfg(feature = "controller-host-flow-control")]
+                        host.state.connections.rx_credits_failed(handle, n);
+                    } else {
+                        // Proof on a board log that credits flow (boot lines can be lost).
+                        static RETURNED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        let before = RETURNED.fetch_add(n as u32, core::sync::atomic::Ordering::Relaxed);
+                        if before == 0 || (before >> 8) != ((before + n as u32) >> 8) {
+                            info!("[host] rx credits returned so far: {}", before + n as u32);
+                        }
+                    }
+                    continue;
+                }
+            };
+            match event {
                 Either5::First(request) => {
                     trace!("[host] poll disconnecting links");
-                    let force = match host.command(Disconnect::new(request.handle(), request.reason())).await {
+                    let force = match host
+                        .async_command(Disconnect::new(request.handle(), request.reason()))
+                        .await
+                    {
                         Ok(_) => false,
                         Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
                             warn!(
@@ -1966,12 +2201,24 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                         }
                         Err(BleHostError::BleHost(Error::NotFound)) => true,
                         Err(BleHostError::BleHost(Error::Disconnected)) => true,
+                        // The controller is already taking this link down (a remote
+                        // or supervision disconnect raced ours): its Disconnection
+                        // Complete follows. One link's status, not a reason to end
+                        // the runner and drop the others.
+                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::CMD_DISALLOWED))) => {
+                            warn!(
+                                "[host] disconnect of {:?} disallowed, waiting for its disconnection event",
+                                request.handle()
+                            );
+                            false
+                        }
                         Err(e) => {
                             return Err(e);
                         }
                     };
                     if force {
                         let _ = host.state.channels.disconnected(request.handle());
+                        host.state.connections.pairing_link_gone(request.handle());
                     }
                     request.confirm(force);
                 }
@@ -1990,50 +2237,58 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 }
                 Either5::Third(action) => match action {
                     #[cfg(feature = "central")]
-                    CancelledCommandState::Connect(_) => {
+                    CancelledCommandState::Connect(ctx) => {
                         trace!("[host] cancel connection create");
-                        if let Err(err) = host.command(LeCreateConnCancel::new()).await {
-                            warn!("[host] error cancelling connection: {:?}", err);
+                        match host.command(LeCreateConnCancel::new()).await {
+                            // The controller ends the initiation with an LE Connection Complete event
+                            // (Unknown Connection Identifier), which returns the state to idle. Going
+                            // idle here instead lets that late event cancel the next connect.
+                            Ok(_) => host.state.connect_command_state.cancel_accepted(ctx),
+                            Err(err) => {
+                                warn!("[host] error cancelling connection: {:?}", err);
+                                // Signal to ensure no one is stuck
+                                host.state.connect_command_state.canceled();
+                            }
                         }
-                        // Signal to ensure no one is stuck
-                        host.state.connect_command_state.canceled();
                     }
                     #[cfg(feature = "peripheral")]
                     CancelledCommandState::Advertise(ext) => {
                         trace!("[host] disabling advertising");
-                        // Cancelling advertising that is ALREADY stopped is success,
-                        // not failure — the desired end state (not advertising)
-                        // already holds. The controller auto-stops advertising when a
-                        // connection is established, so under connect/disconnect churn
-                        // a cancel routinely races a just-completed connect and the
-                        // disable comes back `UNKNOWN_ADVERTISING_IDENTIFIER` (0x42).
-                        //
-                        // Propagating that with `?` was doubly fatal: it killed the
-                        // whole host runner, AND it skipped `canceled()` below, so the
-                        // pending-cancel state stayed set — the restarted runner
-                        // immediately re-issued the same doomed disable and died
-                        // again, wedging BLE in a restart loop with the device no
-                        // longer advertising (HW-observed on nRF52840 under
-                        // `ble_reconnect_flood`; only a reset cleared it).
-                        //
-                        // Mirror the `Connect` arm above: log, do NOT propagate, and
-                        // ALWAYS clear the state so nobody is left stuck.
                         #[cfg(feature = "extended-advertising")]
-                        let res = if ext {
-                            host.command(LeSetExtAdvEnable::new(false, &[])).await
+                        let result = if ext {
+                            host.command(LeSetExtAdvEnable::new(false, &[])).await.map(drop)
                         } else {
-                            host.command(LeSetAdvEnable::new(false)).await
+                            host.command(LeSetAdvEnable::new(false)).await.map(drop)
                         };
                         #[cfg(not(feature = "extended-advertising"))]
-                        let res = {
+                        let result = {
                             // Extended advertising cannot have been started
                             // (`advertise_ext` is compiled out), so `ext` is
                             // always false here.
                             let _ = ext;
-                            host.command(LeSetAdvEnable::new(false)).await
+                            host.command(LeSetAdvEnable::new(false)).await.map(drop)
                         };
-                        if let Err(err) = res {
-                            warn!("[host] error disabling advertising: {:?}", err);
+                        match result {
+                            Ok(()) => {}
+                            // Disabling legacy advertising that is already disabled has no effect
+                            // (Bluetooth Core v6.2, Vol 4, Part E, §7.8.9), but a controller may
+                            // still report "Command Disallowed" for it. That is benign: the disable
+                            // also runs after every accepted legacy advertising connection.
+                            Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::CMD_DISALLOWED))) if !ext => {}
+                            // Any other failure: log, do NOT propagate, and ALWAYS clear the state
+                            // below. The controller auto-stops advertising when a connection is
+                            // established, so under connect/disconnect churn a cancel routinely
+                            // races a just-completed connect and the disable comes back e.g.
+                            // `UNKNOWN_ADVERTISING_IDENTIFIER` (0x42). Propagating it with `?` was
+                            // doubly fatal: it killed the whole host runner, AND it skipped
+                            // `canceled()`, so the pending-cancel state stayed set — the restarted
+                            // runner immediately re-issued the same doomed disable and died again,
+                            // wedging BLE in a restart loop with the device no longer advertising
+                            // (HW-observed on nRF52840 under `ble_reconnect_flood`; only a reset
+                            // cleared it). Mirror the `Connect` arm above.
+                            Err(err) => {
+                                warn!("[host] error disabling advertising: {:?}", err);
+                            }
                         }
                         // Signal to ensure no one is stuck
                         host.state.advertise_command_state.canceled();
@@ -2098,15 +2353,32 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
         let params = host.state.initialized.get().await;
         loop {
             let (conn, pdu) = host.state.connections.outbound().await;
+            let diag_t0 = embassy_time::Instant::now();
+            let diag_op = pdu.as_ref().get(4).copied().unwrap_or(0);
+            let _diag = OnDrop::new(|| {
+                let ms = diag_t0.elapsed().as_millis() as u32;
+                if ms >= 300 || diag_op == 0x03 {
+                    crate::diag::emit(crate::diag::ev::TX_DONE, diag_op as u16, ms);
+                }
+            });
             match host.l2cap_pdu(conn).await {
                 Ok(mut sender) => match sender.send(pdu.as_ref()).await {
                     Ok(()) => {}
                     Err(BleHostError::BleHost(Error::NotFound)) | Err(BleHostError::BleHost(Error::Disconnected)) => {
                         warn!("[host] link disconnected while sending outbound pdu (ignored)");
                     }
+                    // The controller refused data for this handle, typically a
+                    // link it already freed whose Disconnection Complete has not
+                    // been processed yet. That is this link's problem: drop the
+                    // PDU and close the link. Ending the runner here dropped
+                    // every other central too. A dead transport still ends the
+                    // host, through the RX loop's read or the Disconnect below.
                     Err(e) => {
-                        warn!("[host] error sending outbound pdu");
-                        return Err(e);
+                        warn!("[host] error sending outbound pdu to {:?}, disconnecting it", conn);
+                        let _ = e;
+                        host.state
+                            .connections
+                            .request_handle_disconnect(conn, DisconnectReason::RemoteUserTerminatedConn);
                     }
                 },
                 Err(BleHostError::BleHost(Error::NotFound)) => {
@@ -2123,6 +2395,17 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
         }
     }
 }
+
+/// How long the RX loop waits for a link's GATT task to make room for an
+/// inbound ATT PDU before it gives up on the PDU (see
+/// `BleHost::att_backpressure`). Nothing else is read from the controller
+/// meanwhile, so this is also the longest one slow link can hold back every
+/// other link's inbound data and events. A task that is merely busy takes a
+/// PDU within a few milliseconds.
+// Not measured on hardware: tune against what the controller buffers while
+// the host does not read.
+#[cfg(feature = "gatt")]
+const ATT_RX_BACKPRESSURE: Duration = Duration::from_millis(200);
 
 pub struct L2capSender<'a, T: Controller, P: PacketPool> {
     pub(crate) controller: &'a T,
@@ -2213,5 +2496,293 @@ impl<F: FnOnce()> OnDrop<F> {
 impl<F: FnOnce()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         unsafe { self.f.as_ptr().read()() }
+    }
+}
+
+/// The connection event for a completed PHY update procedure, successful or not.
+fn phy_update_event(event: &LePhyUpdateComplete) -> ConnectionEvent {
+    match event.status.to_result() {
+        Ok(()) => ConnectionEvent::PhyUpdated {
+            tx_phy: event.tx_phy,
+            rx_phy: event.rx_phy,
+        },
+        Err(_) => ConnectionEvent::PhyUpdateFailed { status: event.status },
+    }
+}
+
+/// The connection event for a completed connection update procedure, successful or not.
+fn connection_update_event(event: &LeConnectionUpdateComplete) -> ConnectionEvent {
+    match event.status.to_result() {
+        Ok(()) => ConnectionEvent::ConnectionParamsUpdated {
+            conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
+            peripheral_latency: event.peripheral_latency,
+            supervision_timeout: Duration::from_micros(event.supervision_timeout.as_micros()),
+        },
+        Err(_) => ConnectionEvent::ConnectionParamsUpdateFailed { status: event.status },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_hci::param::{PhyKind, Status};
+
+    use super::*;
+
+    #[test]
+    fn phy_update_complete() {
+        // Status, connection handle, TX PHY, RX PHY
+        let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(&[
+            0x00, 0x01, 0x00, 0x02, 0x02
+        ]));
+        assert!(matches!(
+            phy_update_event(&event),
+            ConnectionEvent::PhyUpdated {
+                tx_phy: PhyKind::Le2M,
+                rx_phy: PhyKind::Le2M
+            }
+        ));
+    }
+
+    #[test]
+    fn phy_update_collision() {
+        // The peer started another procedure at the same time: the PHYs are unchanged
+        let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(&[
+            0x2a, 0x01, 0x00, 0x01, 0x01
+        ]));
+        assert!(matches!(
+            phy_update_event(&event),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+    }
+
+    #[test]
+    fn connection_update_complete() {
+        // Status, connection handle, interval 12 x 1.25 ms, latency 0, timeout 400 x 10 ms
+        let event = unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(&[
+            0x00, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x90, 0x01
+        ]));
+        let ConnectionEvent::ConnectionParamsUpdated {
+            conn_interval,
+            peripheral_latency,
+            supervision_timeout,
+        } = connection_update_event(&event)
+        else {
+            panic!("expected ConnectionParamsUpdated");
+        };
+        assert_eq!(conn_interval, Duration::from_micros(15_000));
+        assert_eq!(peripheral_latency, 0);
+        assert_eq!(supervision_timeout, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn connection_update_rejected() {
+        let event = unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(&[
+            0x3b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+        assert!(matches!(
+            connection_update_event(&event),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+    }
+
+    /// A sync that finds an active procedure keeps its update for a later sync.
+    #[cfg(feature = "security")]
+    #[test]
+    fn deferred_resolving_list_sync_keeps_the_update() {
+        use embassy_futures::block_on;
+
+        use crate::mock_controller::MockController;
+        use crate::prelude::DefaultPacketPool;
+        use crate::{Address, HostResources, Identity};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let identity = Identity {
+            addr: Address::random([1, 2, 3, 4, 5, 0xC6]),
+            irk: None,
+        };
+
+        // Advertising became active after `poll_cancelled` took the update.
+        block_on(ble.advertise_command_state().request(false));
+        // The mock controller panics on any command, so this also checks that the sync sends none.
+        block_on(ble.sync_resolving_list(ResolvingListUpdate::Add(identity))).unwrap();
+        assert!(matches!(
+            ble.state.resolving_list_state.borrow().state,
+            Some(ResolvingListUpdate::Add(i)) if i == identity
+        ));
+
+        // A second deferred update makes a full sync, so no update is lost.
+        block_on(ble.sync_resolving_list(ResolvingListUpdate::Remove(identity))).unwrap();
+        assert!(matches!(
+            ble.state.resolving_list_state.borrow().state,
+            Some(ResolvingListUpdate::FullSync)
+        ));
+    }
+
+    /// A request that finds the GATT queue full is refused in its own buffer; a command is dropped.
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn att_request_on_a_full_gatt_queue_gets_an_error_response() {
+        use bt_hci::param::{AddrKind, BdAddr};
+        use embassy_futures::poll_once;
+
+        use crate::mock_controller::MockController;
+        use crate::pdu::Pdu;
+        use crate::prelude::{ConnParams, DefaultPacketPool};
+        use crate::{Address, HostResources, PacketPool};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let conn = ConnHandle::new(7);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        let att = |bytes: &[u8]| {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..bytes.len()].copy_from_slice(bytes);
+            Pdu::new(packet, bytes.len())
+        };
+
+        // Write Request to attribute 0x1234.
+        ble.att_queue_full(conn, att(&[0x12, 0x34, 0x12, 0xAA]));
+        let Poll::Ready((handle, pdu)) = poll_once(ble.connections().outbound()) else {
+            panic!("no error response");
+        };
+        assert_eq!(handle, conn);
+        // L2CAP (length 5, CID 4), Error Response to opcode 0x12, handle 0x1234, insufficient resources.
+        assert_eq!(pdu.as_ref(), &[5, 0, 4, 0, 0x01, 0x12, 0x34, 0x12, 0x11]);
+
+        // Write Command: no reply exists, so the loss is made visible by closing the link.
+        assert!(ble.connections().poll_disconnecting(None).is_pending());
+        ble.att_queue_full(conn, att(&[0x52, 0x34, 0x12, 0xAA]));
+        assert!(poll_once(ble.connections().outbound()).is_pending());
+        assert!(ble.connections().poll_disconnecting(None).is_ready());
+    }
+
+    /// A PDU that finds the GATT queue full waits for the link's task instead of being dropped.
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn att_pdu_on_a_full_gatt_queue_waits_for_room() {
+        use bt_hci::param::{AddrKind, BdAddr};
+        use embassy_futures::poll_once;
+
+        use crate::mock_controller::MockController;
+        use crate::pdu::Pdu;
+        use crate::prelude::{ConnParams, DefaultPacketPool};
+        use crate::{Address, HostResources, PacketPool};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let conn = ConnHandle::new(7);
+        let conns = ble.connections();
+        conns
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        // Write Commands, each its own value, until the queue is full.
+        let command = |n: u8| {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..4].copy_from_slice(&[0x52, 0x34, 0x12, n]);
+            Pdu::new(packet, 4)
+        };
+        let mut n = 0;
+        let held = loop {
+            match conns.post_gatt(conn, command(n)).unwrap() {
+                None => n += 1,
+                Some(pdu) => break pdu,
+            }
+        };
+        conns.hold_gatt(conn, held);
+
+        let mut wait = core::pin::pin!(ble.att_backpressure());
+        assert!(poll_once(wait.as_mut()).is_pending());
+        // The link's task takes the oldest PDU: the held one goes in, in order.
+        let take = || conns.with_connected_handle(conn, |s| Ok(s.gatt.try_receive().ok().map(|p| p.as_ref()[3])));
+        assert_eq!(take(), Ok(Some(0)));
+        assert!(poll_once(wait.as_mut()).is_ready());
+        let mut last = None;
+        while let Ok(Some(v)) = take() {
+            last = Some(v);
+        }
+        assert_eq!(last, Some(n));
+        // Nothing was dropped, nobody was disconnected.
+        assert!(conns.poll_disconnecting(None).is_pending());
+    }
+
+    /// The response to an L2CAP Connection Parameter Update Request uses the identifier of the request.
+    #[cfg(feature = "central")]
+    #[test]
+    fn conn_param_update_response_uses_request_identifier() {
+        use bt_hci::param::{AddrKind, BdAddr};
+        use embassy_futures::block_on;
+
+        use crate::mock_controller::MockController;
+        use crate::prelude::{ConnParams, ConnectionEvent, DefaultPacketPool};
+        use crate::{Address, HostResources};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let stack = crate::new(MockController::new(), &mut resources).build();
+        let ble = stack.host();
+        let _ = ble.state.initialized.init(InitialState {
+            acl_max: 27,
+            acl_total: 1,
+        });
+        ble.connections().set_link_credits(1);
+
+        let conn = ConnHandle::new(33);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Central,
+                ConnParams::new(),
+            )
+            .unwrap();
+        let Poll::Ready(connection) = ble.connections().poll_accept(LeConnRole::Central, &[], None) else {
+            panic!("connection not accepted");
+        };
+
+        // Connection Parameter Update Request: code 0x12, identifier 7, length 8,
+        // interval min 24, interval max 40, latency 0, timeout 400.
+        ble.channels()
+            .signal(
+                conn,
+                &[0x12, 7, 8, 0, 24, 0, 40, 0, 0, 0, 0x90, 0x01],
+                ble.connections(),
+            )
+            .unwrap();
+        let ConnectionEvent::RequestConnectionParams(request) = block_on(connection.next()) else {
+            panic!("no connection parameters request");
+        };
+        block_on(request.reject(&stack)).unwrap();
+
+        // L2CAP header (length 6, CID 5), then the response: code 0x13, identifier 7, length 2, result 1.
+        let acl = stack.controller.acl.borrow();
+        assert_eq!(acl.as_slice(), &[[6, 0, 0x05, 0, 0x13, 7, 2, 0, 1, 0]]);
     }
 }

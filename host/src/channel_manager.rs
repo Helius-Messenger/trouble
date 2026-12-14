@@ -19,9 +19,9 @@ use crate::l2cap::{L2capChannel, L2capPendingConnection};
 use crate::pdu::{Pdu, Sdu};
 use crate::prelude::{ConnectionEvent, ConnectionParamsRequest, L2capChannelConfig};
 use crate::types::l2cap::{
-    CommandRejectRes, ConnParamUpdateReq, ConnParamUpdateRes, DisconnectionReq, DisconnectionRes, L2capHeader,
-    L2capSignal, L2capSignalCode, L2capSignalHeader, LeCreditConnReq, LeCreditConnRes, LeCreditConnResultCode,
-    LeCreditFlowInd, L2CAP_CID_LE_U_SIGNAL,
+    CommandRejectInvalidCid, CommandRejectRes, ConnParamUpdateReq, ConnParamUpdateRes, DisconnectionReq,
+    DisconnectionRes, L2capHeader, L2capSignal, L2capSignalCode, L2capSignalHeader, LeCreditConnReq, LeCreditConnRes,
+    LeCreditConnResultCode, LeCreditFlowInd, L2CAP_CID_LE_U_SIGNAL,
 };
 use crate::{config, BleHostError, Error, PacketPool};
 
@@ -29,6 +29,10 @@ const BASE_ID: u16 = 0x40;
 
 /// BT Core Spec Vol 3, Part A, Section 6.2.1: RTX signaling timeout.
 const L2CAP_RTX_TIMEOUT: embassy_time::Duration = embassy_time::Duration::from_secs(30);
+
+/// The smallest MTU and MPS of an LE credit based channel (Core spec, Vol 3, Part A, 4.22 and 4.23).
+const MIN_L2CAP_MTU: u16 = 23;
+const MIN_L2CAP_MPS: u16 = 23;
 
 struct State {
     next_req_id: u8,
@@ -43,6 +47,15 @@ struct State {
 pub struct ChannelManager<'d, P: PacketPool> {
     state: RefCell<State>,
     channels: &'d RefCell<[ChannelStorage<P::Packet>]>,
+}
+
+impl<P: PacketPool> Drop for ChannelManager<'_, P> {
+    fn drop(&mut self) {
+        // The storage is borrowed from `HostResources` and would otherwise keep its pooled packets.
+        for storage in self.channels.borrow_mut().iter_mut() {
+            *storage = ChannelStorage::new();
+        }
+    }
 }
 
 pub(crate) struct PacketChannel<P, const QLEN: usize> {
@@ -72,6 +85,11 @@ impl<P, const QLEN: usize> PacketChannel<P, QLEN> {
 
     pub fn poll_receive(&self, cx: &mut Context<'_>) -> Poll<Option<Pdu<P>>> {
         self.chan.poll_receive(cx)
+    }
+
+    /// Number of SDUs in the queue.
+    pub fn len(&self) -> usize {
+        self.chan.len()
     }
 
     pub fn clear(&self) {
@@ -444,6 +462,8 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
             storage.mtu = mtu;
             storage.mps = mps;
             storage.flow_control = CreditFlowControl::new(*flow_policy, credits);
+            // May be capped to the inbound queue size.
+            credits = storage.flow_control.available();
             storage.state = ChannelState::Connecting(req_id);
         })?;
 
@@ -579,7 +599,16 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                     #[cfg(feature = "channel-metrics")]
                     storage.metrics.received(1);
                     if !storage.reassembly.in_progress() {
-                        let (first, _) = pdu.as_ref().split_at(2);
+                        // The first K-frame of an SDU starts with the 2-byte SDU length.
+                        let Some((first, _)) = pdu.as_ref().split_at_checked(2) else {
+                            warn!(
+                                "[l2cap][cid = {}] first K-frame without SDU length, disconnecting channel",
+                                channel
+                            );
+                            storage.disconnect();
+                            self.state.borrow_mut().disconnect_waker.wake();
+                            return Err(Error::InvalidValue);
+                        };
                         let sdu_len: u16 = u16::from_le_bytes([first[0], first[1]]);
 
                         storage
@@ -668,12 +697,12 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                 L2capSignalCode::DISCONNECTION_REQ => {
                     let req = DisconnectionReq::from_hci_bytes_complete(signal_data)?;
                     debug!("[l2cap][conn = {:?}, cid = {}] disconnect request", conn, req.dcid);
-                    self.handle_disconnect_request(conn, header.identifier, req.dcid, manager)
+                    self.handle_disconnect_request(conn, header.identifier, req.dcid, req.scid, manager)
                 }
                 L2capSignalCode::DISCONNECTION_RES => {
                     let res = DisconnectionRes::from_hci_bytes_complete(signal_data)?;
                     debug!("[l2cap][conn = {:?}, cid = {}] disconnect response", conn, res.scid);
-                    self.handle_disconnect_response(res.scid)
+                    self.handle_disconnect_response(conn, res.dcid, res.scid)
                 }
                 L2capSignalCode::CONN_PARAM_UPDATE_REQ => {
                     if manager.role_by_handle(conn) != Some(LeConnRole::Central) {
@@ -712,6 +741,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                         let req = ConnectionParamsRequest::new(
                             params,
                             conn,
+                            Some(header.identifier),
                             #[cfg(feature = "connection-params-update")]
                             true,
                         );
@@ -756,6 +786,8 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
             let mut state = self.state.borrow_mut();
             if !state.is_spsm_registered(req.spsm) {
                 Err(LeCreditConnResultCode::SpsmNotSupported)
+            } else if req.mps < MIN_L2CAP_MPS || req.mtu < MIN_L2CAP_MTU {
+                Err(LeCreditConnResultCode::UnacceptableParameters)
             } else if !manager.is_l2cap_listening(conn) {
                 Err(LeCreditConnResultCode::NoResources)
             } else {
@@ -876,10 +908,21 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         conn: ConnHandle,
         identifier: u8,
         cid: u16,
+        scid: u16,
         manager: &ConnectionManager<'_, P>,
     ) -> Result<(), Error> {
         for storage in self.channels.borrow_mut().iter_mut() {
-            if cid == storage.cid {
+            // Only an open channel of this connection. A free slot has CID 0 and no connection.
+            let open = matches!(storage.state, ChannelState::Connected | ChannelState::Disconnecting);
+            if open && storage.conn == Some(conn) && cid == storage.cid {
+                // The DCID matches but the SCID does not: discard the request (Vol 3, Part A, 4.6).
+                if scid != storage.peer_cid {
+                    warn!(
+                        "[l2cap][conn = {:?}, cid = {}] disconnect request with a wrong source CID",
+                        conn, cid
+                    );
+                    return Ok(());
+                }
                 storage.state = ChannelState::PeerDisconnecting(identifier);
                 let _ = storage.inbound.close();
                 self.state.borrow_mut().disconnect_waker.wake();
@@ -890,12 +933,27 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
             "[l2cap][conn = {:?}, cid = {}] disconnect request for unknown channel",
             conn, cid
         );
-        Self::try_send_signal(conn, identifier, &CommandRejectRes { reason: 2 }, manager)
+        // The reason "Invalid CID in request" has the two CIDs of the request as data.
+        Self::try_send_signal(
+            conn,
+            identifier,
+            &CommandRejectInvalidCid {
+                reason: 2,
+                local_cid: cid,
+                remote_cid: scid,
+            },
+            manager,
+        )
     }
 
-    fn handle_disconnect_response(&self, cid: u16) -> Result<(), Error> {
+    fn handle_disconnect_response(&self, conn: ConnHandle, dcid: u16, scid: u16) -> Result<(), Error> {
         for storage in self.channels.borrow_mut().iter_mut() {
-            if storage.state == ChannelState::Disconnecting && cid == storage.cid {
+            // The CIDs are those of our request. A response that does not match is discarded (Vol 3, Part A, 4.7).
+            if storage.state == ChannelState::Disconnecting
+                && storage.conn == Some(conn)
+                && scid == storage.cid
+                && dcid == storage.peer_cid
+            {
                 storage.close();
                 break;
             }
@@ -1087,9 +1145,10 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         &self,
         handle: ConnHandle,
         host: &BleHost<'_, T, P>,
+        identifier: Option<u8>,
         param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
-        let identifier = self.next_request_id();
+        let identifier = identifier.unwrap_or_else(|| self.next_request_id());
         let mut tx = [0; 16];
         host.l2cap_signal(handle, identifier, param, &mut tx[..]).await
     }
@@ -1114,7 +1173,8 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         let (conn, cid, credits) = {
             let mut chan = self.channel_mut(index);
             if chan.state == ChannelState::Connected {
-                (chan.conn.unwrap(), chan.cid, chan.flow_control.process())
+                let free_slots = (config::L2CAP_RX_QUEUE_SIZE - chan.inbound.len()) as u16;
+                (chan.conn.unwrap(), chan.cid, chan.flow_control.process(free_slots))
             } else {
                 debug!("[l2cap][flow_control_process] channel {:?} not found", index);
                 return Err(Error::NotFound.into());
@@ -1538,15 +1598,19 @@ impl Default for CreditFlowPolicy {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct CreditFlowControl {
     policy: CreditFlowPolicy,
+    /// Credits the peer holds.
     credits: u16,
+    /// Credits used by the peer since the last grant.
     received: u16,
 }
 
 impl CreditFlowControl {
+    /// Initial credits are capped to the inbound queue size.
     const fn new(policy: CreditFlowPolicy, initial_credits: u16) -> Self {
+        let max = config::L2CAP_RX_QUEUE_SIZE as u16;
         Self {
             policy,
-            credits: initial_credits,
+            credits: if initial_credits > max { max } else { initial_credits },
             received: 0,
         }
     }
@@ -1565,19 +1629,24 @@ impl CreditFlowControl {
         self.credits = self.credits.saturating_add(amount);
     }
 
-    // Check if policy says we should grant more credits
-    fn process(&mut self) -> Option<u16> {
+    /// Credits to grant, if the policy says so. The peer never holds more credits than
+    /// there are free inbound queue slots, so it cannot overflow the queue.
+    fn process(&mut self, free_slots: u16) -> Option<u16> {
+        let grant = self.received.min(free_slots.saturating_sub(self.credits));
+        if grant == 0 {
+            return None;
+        }
         match self.policy {
             CreditFlowPolicy::Every(count) => {
                 if self.received >= count {
-                    Some(self.received)
+                    Some(grant)
                 } else {
                     None
                 }
             }
             CreditFlowPolicy::MinThreshold(threshold) => {
                 if self.credits < threshold {
-                    Some(self.received)
+                    Some(grant)
                 } else {
                     None
                 }
@@ -1678,5 +1747,374 @@ mod tests {
             chan,
             Poll::Ready(Err(BleHostError::BleHost(Error::Disconnected)))
         ));
+    }
+
+    /// A Disconnection Request for CID 0 (the CID of a free slot) must not change a free slot.
+    /// A request for an open channel of another connection must not close it, and a request
+    /// with a wrong source CID must not close a channel.
+    #[test]
+    fn disconnect_request_only_for_own_open_channel() {
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        let other = ConnHandle::new(34);
+        for handle in [conn, other] {
+            ble.connections()
+                .connect(
+                    handle,
+                    Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                    LeConnRole::Peripheral,
+                    ConnParams::new(),
+                )
+                .unwrap();
+        }
+        // An open channel of the other connection.
+        ble.channels()
+            .alloc(other, None, |storage| {
+                storage.conn = Some(other);
+                storage.state = ChannelState::Connected;
+            })
+            .unwrap();
+        let open_cid = ble
+            .channels()
+            .channels
+            .borrow()
+            .iter()
+            .find(|s| s.conn == Some(other))
+            .unwrap()
+            .cid;
+
+        // Disconnection Request: code 0x06, identifier 1, length 4, DCID, SCID.
+        for dcid in [0u16, open_cid] {
+            let [low, high] = dcid.to_le_bytes();
+            let _ = ble
+                .channels()
+                .signal(conn, &[0x06, 1, 4, 0, low, high, 0x40, 0], ble.connections());
+        }
+        for storage in ble.channels().channels.borrow().iter() {
+            assert!(
+                !matches!(storage.state, ChannelState::PeerDisconnecting(_)),
+                "slot {} (conn {:?}) was changed",
+                storage.cid,
+                storage.conn.map(|c| c.raw())
+            );
+        }
+        // An open channel of this connection, with peer CID 0x77: a wrong source
+        // CID does not close it, the correct one does.
+        ble.channels()
+            .alloc(conn, None, |storage| {
+                storage.conn = Some(conn);
+                storage.peer_cid = 0x77;
+                storage.state = ChannelState::Connected;
+            })
+            .unwrap();
+        let own_cid = ble
+            .channels()
+            .channels
+            .borrow()
+            .iter()
+            .find(|s| s.conn == Some(conn))
+            .unwrap()
+            .cid;
+        let [low, high] = own_cid.to_le_bytes();
+        let _ = ble
+            .channels()
+            .signal(conn, &[0x06, 2, 4, 0, low, high, 0x78, 0], ble.connections());
+        let state = |cid: u16| {
+            ble.channels()
+                .channels
+                .borrow()
+                .iter()
+                .find(|s| s.cid == cid)
+                .unwrap()
+                .state
+                .clone()
+        };
+        assert!(matches!(state(own_cid), ChannelState::Connected), "wrong source CID");
+        let _ = ble
+            .channels()
+            .signal(conn, &[0x06, 3, 4, 0, low, high, 0x77, 0], ble.connections());
+        assert!(
+            matches!(state(own_cid), ChannelState::PeerDisconnecting(3)),
+            "correct source CID"
+        );
+    }
+
+    /// A Disconnection Response closes a channel only if its CIDs are those of our request.
+    #[test]
+    fn disconnect_response_must_match_the_request() {
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        let other = ConnHandle::new(34);
+        for handle in [conn, other] {
+            ble.connections()
+                .connect(
+                    handle,
+                    Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                    LeConnRole::Peripheral,
+                    ConnParams::new(),
+                )
+                .unwrap();
+        }
+        let idx = ble
+            .channels()
+            .alloc(conn, None, |storage| {
+                storage.conn = Some(conn);
+                storage.peer_cid = 0x77;
+                storage.state = ChannelState::Disconnecting;
+            })
+            .unwrap();
+        let cid = ble.channels().channels.borrow()[idx.0 as usize].cid;
+        let state = || ble.channels().channels.borrow()[idx.0 as usize].state.clone();
+
+        // Disconnection Response: code 0x07, identifier, length 4, DCID, SCID.
+        let [low, high] = cid.to_le_bytes();
+        // Another connection, a wrong DCID and a wrong SCID.
+        let _ = ble
+            .channels()
+            .signal(other, &[0x07, 1, 4, 0, 0x77, 0, low, high], ble.connections());
+        let _ = ble
+            .channels()
+            .signal(conn, &[0x07, 1, 4, 0, 0x78, 0, low, high], ble.connections());
+        let _ = ble
+            .channels()
+            .signal(conn, &[0x07, 1, 4, 0, 0x77, 0, 0, 0], ble.connections());
+        assert!(matches!(state(), ChannelState::Disconnecting));
+
+        let _ = ble
+            .channels()
+            .signal(conn, &[0x07, 1, 4, 0, 0x77, 0, low, high], ble.connections());
+        assert!(!matches!(state(), ChannelState::Disconnecting));
+    }
+
+    /// The first K-frame of an SDU without the 2-byte SDU length is an error, not a panic.
+    #[cfg(not(feature = "l2cap-sdu-reassembly-optimization"))]
+    #[test]
+    fn first_k_frame_without_sdu_length() {
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        for len in 0..2 {
+            let idx = ble
+                .channels()
+                .alloc(conn, Some(0x40 + len as u16), |storage| {
+                    storage.state = ChannelState::Connected;
+                    storage.flow_control = CreditFlowControl::new(CreditFlowPolicy::Every(1), 4);
+                })
+                .unwrap();
+            let cid = ble.channels().channels.borrow()[idx.0 as usize].cid;
+
+            let packet = DefaultPacketPool::allocate().unwrap();
+            let result = ble.channels().dispatch(cid, Pdu::new(packet, len));
+            assert!(matches!(result, Err(Error::InvalidValue)), "len = {len}");
+            // The channel must be disconnected, as for an invalid SDU length.
+            assert_eq!(
+                ble.channels().channels.borrow()[idx.0 as usize].state,
+                ChannelState::Disconnecting,
+                "len = {len}"
+            );
+            assert!(matches!(ble.channels().poll_disconnecting(None), Poll::Ready(_)));
+        }
+    }
+
+    /// Same as `first_k_frame_without_sdu_length`, for the SDU reassembly in `BleHost::handle_acl`.
+    #[cfg(feature = "l2cap-sdu-reassembly-optimization")]
+    #[test]
+    fn first_k_frame_without_sdu_length_in_acl() {
+        use bt_hci::data::{AclBroadcastFlag, AclPacket, AclPacketBoundary};
+
+        struct Handler;
+        impl crate::prelude::EventHandler for Handler {}
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 4> = HostResources::new();
+        let ble = MockController::new();
+        let builder = crate::new(ble, &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+
+        // (L2CAP PDU length, information payload): two complete K-frames that are too short, then
+        // first ACL fragments that do not hold the full SDU length. These are not supported, but
+        // must not panic.
+        let frames: [(u16, &[u8]); 4] = [(0, &[]), (1, &[0x01]), (10, &[]), (10, &[0x01])];
+        for (i, (pdu_len, payload)) in frames.into_iter().enumerate() {
+            let idx = ble
+                .channels()
+                .alloc(conn, Some(0x40 + i as u16), |storage| {
+                    storage.state = ChannelState::Connected;
+                    storage.mtu = 23;
+                    storage.mps = 23;
+                    storage.flow_control = CreditFlowControl::new(CreditFlowPolicy::Every(1), 4);
+                })
+                .unwrap();
+            let cid = ble.channels().channels.borrow()[idx.0 as usize].cid;
+
+            let mut data = [0u8; 5];
+            data[..2].copy_from_slice(&pdu_len.to_le_bytes());
+            data[2..4].copy_from_slice(&cid.to_le_bytes());
+            data[4..4 + payload.len()].copy_from_slice(payload);
+            let acl = AclPacket::new(
+                conn,
+                AclPacketBoundary::FirstFlushable,
+                AclBroadcastFlag::PointToPoint,
+                &data[..4 + payload.len()],
+            );
+
+            let result = ble.handle_acl(acl, &Handler);
+            assert!(matches!(result, Err(Error::InvalidValue)), "frame {i}");
+            if usize::from(pdu_len) != payload.len() {
+                continue;
+            }
+            assert_eq!(
+                ble.channels().channels.borrow()[idx.0 as usize].state,
+                ChannelState::Disconnecting,
+                "frame {i}"
+            );
+        }
+    }
+
+    /// A connection request with an MTU or MPS below 23 does not create a channel.
+    #[test]
+    fn connection_request_minimum_mtu_mps() {
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            )
+            .unwrap();
+        ble.channels().state.borrow_mut().registered_spsms[0] |= 1 << 1;
+        ble.connections().set_l2cap_listening(0, true);
+
+        // LE Credit Based Connection Request: code 0x14, identifier, length 10, SPSM, SCID, MTU, MPS, credits.
+        let request = |mtu: u16, mps: u16| {
+            let mut data = [0x14, 1, 10, 0, 1, 0, 0x40, 0, 0, 0, 0, 0, 1, 0];
+            data[8..10].copy_from_slice(&mtu.to_le_bytes());
+            data[10..12].copy_from_slice(&mps.to_le_bytes());
+            data
+        };
+        let channels_in_use = || {
+            ble.channels()
+                .channels
+                .borrow()
+                .iter()
+                .filter(|s| s.state != ChannelState::Disconnected)
+                .count()
+        };
+        for (mtu, mps) in [(22, 23), (23, 22), (23, 0), (0, 23)] {
+            let _ = ble.channels().signal(conn, &request(mtu, mps), ble.connections());
+            assert_eq!(channels_in_use(), 0, "mtu = {mtu}, mps = {mps}");
+
+            // The host answers with an LE Credit Based Connection Response with the result
+            // "unacceptable parameters" (0x000B).
+            let Poll::Ready((handle, pdu)) = embassy_futures::poll_once(ble.connections().outbound()) else {
+                panic!("no response, mtu = {mtu}, mps = {mps}");
+            };
+            assert_eq!(handle, conn);
+            let pdu = pdu.as_ref();
+            // L2CAP header (length, CID), then the signal: code 0x15, identifier 1, length 10.
+            assert_eq!(&pdu[..8], &[14, 0, 0x05, 0, 0x15, 1, 10, 0], "mtu = {mtu}, mps = {mps}");
+            // The result field is the last field of the response.
+            assert_eq!(&pdu[16..18], &[0x0B, 0], "mtu = {mtu}, mps = {mps}");
+        }
+
+        // The minimum itself is accepted.
+        let _ = ble.channels().signal(conn, &request(23, 23), ble.connections());
+        assert_eq!(channels_in_use(), 1);
+    }
+
+    #[test]
+    fn dropping_stack_returns_channel_packets() {
+        use crate::tests::{live_packets, CountingPool};
+
+        let mut resources: HostResources<CountingPool, 1, 1> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let channels = &builder.host_state.as_ref().unwrap().channels;
+        let conn = ConnHandle::new(33);
+        let idx = channels
+            .alloc(conn, None, |storage| {
+                storage.conn = Some(conn);
+                storage.state = ChannelState::Connected;
+            })
+            .unwrap();
+        channels
+            .channel(idx)
+            .inbound
+            .try_send(Pdu::new(CountingPool::allocate().unwrap(), 0))
+            .unwrap();
+        assert_eq!(live_packets(), 1);
+
+        drop(builder.build());
+        assert_eq!(live_packets(), 0);
+    }
+
+    /// The peer never holds more credits than there are free inbound queue slots.
+    #[test]
+    fn credits_never_exceed_free_rx_queue_slots() {
+        let queue = config::L2CAP_RX_QUEUE_SIZE as u16;
+        for policy in [CreditFlowPolicy::Every(1), CreditFlowPolicy::MinThreshold(queue)] {
+            // Initial credits are capped to the queue size.
+            let mut fc = CreditFlowControl::new(policy, 2 * queue);
+            assert_eq!(fc.available(), queue);
+
+            // The peer fills the queue, the reader takes one SDU: one slot is free.
+            fc.confirm_received(queue);
+            let queued = queue - 1;
+            let grant = fc.process(queue - queued).unwrap();
+            fc.confirm_granted(grant);
+            assert_eq!(fc.available() + queued, queue, "{policy:?}");
+
+            // The reader empties the queue: the peer gets all credits back.
+            let grant = fc.process(queue).unwrap();
+            fc.confirm_granted(grant);
+            assert_eq!(fc.available(), queue, "{policy:?}");
+        }
     }
 }

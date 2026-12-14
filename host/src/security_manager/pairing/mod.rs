@@ -1,6 +1,5 @@
 use bt_hci::param::ConnHandle;
 use embassy_time::Instant;
-use rand_core::{CryptoRng, RngCore};
 
 use self::util::PairingMethod;
 use crate::connection::{ConnectionEvent, SecurityLevel};
@@ -47,6 +46,7 @@ impl PairingData {
     }
 }
 
+#[cfg(feature = "central")]
 pub mod central;
 #[cfg(feature = "legacy-pairing")]
 pub mod legacy_central;
@@ -97,6 +97,7 @@ pub trait PairingOps<P: PacketPool> {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum State {
+    #[cfg(feature = "central")]
     Central(central::Pairing),
     Peripheral(peripheral::Pairing),
     #[cfg(feature = "legacy-pairing")]
@@ -115,6 +116,7 @@ pub struct Pairing {
 impl Pairing {
     pub(crate) fn is_central(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(_) => true,
             #[cfg(feature = "legacy-pairing")]
             State::LegacyCentral(_) => true,
@@ -134,6 +136,7 @@ impl Pairing {
 
     pub(crate) fn result(&self) -> Option<Result<(), Error>> {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.result(),
             State::Peripheral(p) => p.result(),
             #[cfg(feature = "legacy-pairing")]
@@ -143,43 +146,42 @@ impl Pairing {
         }
     }
 
-    pub(crate) fn handle_l2cap_command<P: PacketPool, OPS: PairingOps<P>, RNG: CryptoRng + RngCore>(
+    pub(crate) fn handle_l2cap_command<P: PacketPool, OPS: PairingOps<P>>(
         &mut self,
         command: Command,
         payload: &[u8],
         ops: &mut OPS,
-        rng: &mut RNG,
     ) -> Result<(), Error> {
-        self.handle_input(Input::Command(command, payload), ops, rng)
+        self.handle_input(Input::Command(command, payload), ops)
     }
 
-    pub(crate) fn handle_event<P: PacketPool, OPS: PairingOps<P>, RNG: CryptoRng + RngCore>(
+    pub(crate) fn handle_event<P: PacketPool, OPS: PairingOps<P>>(
         &mut self,
         event: Event,
         ops: &mut OPS,
-        rng: &mut RNG,
     ) -> Result<(), Error> {
-        self.handle_input(Input::Event(event), ops, rng)
+        self.handle_input(Input::Event(event), ops)
     }
 
-    fn handle_input<P: PacketPool, OPS: PairingOps<P>, RNG: CryptoRng + RngCore>(
+    fn handle_input<P: PacketPool, OPS: PairingOps<P>>(
         &mut self,
         input: Input<'_>,
         ops: &mut OPS,
-        rng: &mut RNG,
     ) -> Result<(), Error> {
         match &mut self.state {
-            State::Central(central) => central.handle_input(input, &mut self.pairing_data, ops, rng),
-            State::Peripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops, rng),
+            #[cfg(feature = "central")]
+            State::Central(central) => central.handle_input(input, &mut self.pairing_data, ops),
+            State::Peripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
             #[cfg(feature = "legacy-pairing")]
-            State::LegacyCentral(central) => central.handle_input(input, &mut self.pairing_data, ops, rng),
+            State::LegacyCentral(central) => central.handle_input(input, &mut self.pairing_data, ops),
             #[cfg(feature = "legacy-pairing")]
-            State::LegacyPeripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops, rng),
+            State::LegacyPeripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
         }
     }
 
     pub(crate) fn security_level(&self) -> SecurityLevel {
         let is_encrypted = match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_encrypted(),
             State::Peripheral(p) => p.is_encrypted(),
             #[cfg(feature = "legacy-pairing")]
@@ -202,6 +204,7 @@ impl Pairing {
         self.pairing_data.bond_information.as_ref()
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn new_central(local_address: Address, peer_address: Address, local_io: IoCapabilities) -> Pairing {
         Pairing {
             pairing_data: PairingData::new(
@@ -214,6 +217,7 @@ impl Pairing {
         }
     }
 
+    #[cfg(feature = "central")]
     pub(crate) fn initiate_central<P: PacketPool, OPS: PairingOps<P>>(
         local_address: Address,
         peer_address: Address,
@@ -319,6 +323,7 @@ impl Pairing {
 
     pub(crate) fn is_waiting_bonded_encryption(&self) -> bool {
         match &self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.is_waiting_bonded_encryption(),
             _ => false,
         }
@@ -342,6 +347,7 @@ impl Pairing {
 
     pub(crate) fn mark_timeout(&mut self) {
         match &mut self.state {
+            #[cfg(feature = "central")]
             State::Central(c) => c.mark_timeout(),
             State::Peripheral(p) => p.mark_timeout(),
             #[cfg(feature = "legacy-pairing")]
@@ -375,8 +381,6 @@ pub enum Event {
 
 #[cfg(test)]
 mod tests {
-    use rand_chacha::{ChaCha12Core, ChaCha12Rng};
-    use rand_core::SeedableRng;
 
     use super::*;
     use crate::{Identity, Packet};
@@ -421,6 +425,7 @@ mod tests {
         pub(crate) encryptions: heapless::Vec<LongTermKey, 10>,
         pub(crate) connection_events: heapless::Vec<ConnectionEvent, 10>,
         pub(crate) bond_information: Option<BondInformation>,
+        pub(crate) bond_rejected: bool,
         pub(crate) bondable: bool,
         pub(crate) oob_available: bool,
         pub(crate) passkey: Option<u32>,
@@ -430,14 +435,14 @@ mod tests {
 
     impl<const N: usize> TestOps<N> {
         pub(crate) fn new(seed: u64) -> Self {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(seed).into();
-            let secret_key = crate::security_manager::crypto::SecretKey::new(&mut rng);
+            let secret_key = crate::security_manager::crypto::SecretKey::new();
             let public_key = secret_key.public_key();
             Self {
                 sent_packets: heapless::Vec::new(),
                 encryptions: heapless::Vec::new(),
                 connection_events: heapless::Vec::new(),
                 bond_information: None,
+                bond_rejected: false,
                 bondable: false,
                 oob_available: false,
                 passkey: None,
@@ -481,6 +486,9 @@ mod tests {
         }
 
         fn try_enable_bonded_encryption(&mut self) -> Result<Option<BondInformation>, Error> {
+            if self.bond_rejected {
+                return Ok(None);
+            }
             if let Some(bond) = &self.bond_information {
                 self.encryptions.push(bond.ltk.clone()).unwrap();
                 Ok(Some(bond.clone()))
@@ -555,11 +563,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -568,10 +574,10 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -612,11 +618,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -639,16 +643,15 @@ mod tests {
 
         assert_eq!(central_numeric, peripheral_numeric);
         central_pairing
-            .handle_event(Event::PassKeyConfirm, &mut central_ops, &mut rng)
+            .handle_event(Event::PassKeyConfirm, &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::PassKeyConfirm, &mut peripheral_ops, &mut rng)
+            .handle_event(Event::PassKeyConfirm, &mut peripheral_ops)
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -657,10 +660,10 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -704,11 +707,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -725,16 +726,15 @@ mod tests {
         ));
 
         central_pairing
-            .handle_event(Event::PassKeyInput(123456), &mut central_ops, &mut rng)
+            .handle_event(Event::PassKeyInput(123456), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::PassKeyInput(123456), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::PassKeyInput(123456), &mut peripheral_ops)
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -743,10 +743,10 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -790,11 +790,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -812,13 +810,12 @@ mod tests {
         ));
 
         central_pairing
-            .handle_event(Event::PassKeyInput(pass_key.value()), &mut central_ops, &mut rng)
+            .handle_event(Event::PassKeyInput(pass_key.value()), &mut central_ops)
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -827,10 +824,10 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -869,11 +866,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -891,13 +886,12 @@ mod tests {
         ));
 
         peripheral_pairing
-            .handle_event(Event::PassKeyInput(pass_key.value()), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::PassKeyInput(pass_key.value()), &mut peripheral_ops)
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -906,10 +900,10 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -955,11 +949,9 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -968,17 +960,16 @@ mod tests {
 
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         // Exchange identity keys after encryption
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1044,8 +1035,6 @@ mod tests {
             encryption_key_len: 16,
         });
 
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
-
         let mut peripheral_pairing = Pairing::new_peripheral(peripheral, central, IoCapabilities::NoInputNoOutput);
         let mut central_pairing = Pairing::initiate_central(
             central,
@@ -1061,10 +1050,10 @@ mod tests {
         assert_eq!(central_ops.encryptions[0], LongTermKey(1));
 
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -1123,8 +1112,6 @@ mod tests {
             encryption_key_len: 16,
         });
 
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
-
         let mut peripheral_pairing = Pairing::initiate_peripheral(
             peripheral,
             central,
@@ -1140,7 +1127,6 @@ mod tests {
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1153,10 +1139,10 @@ mod tests {
         assert_eq!(central_ops.encryptions[0], LongTermKey(1));
 
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(matches!(
@@ -1185,7 +1171,6 @@ mod tests {
     fn transmit_packets<const N: usize>(
         peripheral_ops: &mut TestOps<N>,
         central_ops: &mut TestOps<N>,
-        rng: &mut ChaCha12Rng,
         peripheral_pairing: &mut Pairing,
         central_pairing: &mut Pairing,
         num_central_data_sent: &mut usize,
@@ -1202,7 +1187,6 @@ mod tests {
                         central_ops.sent_packets[*num_central_data_sent].command,
                         central_ops.sent_packets[*num_central_data_sent].payload(),
                         peripheral_ops,
-                        rng,
                     )
                     .unwrap();
                 *num_central_data_sent += 1;
@@ -1214,7 +1198,6 @@ mod tests {
                         peripheral_ops.sent_packets[*num_peripheral_data_sent].command,
                         peripheral_ops.sent_packets[*num_peripheral_data_sent].payload(),
                         central_ops,
-                        rng,
                     )
                     .unwrap();
                 *num_peripheral_data_sent += 1;
@@ -1234,6 +1217,58 @@ mod tests {
     }
 
     #[test]
+    fn rejected_bond_security_request_does_not_start_pairing() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let central = Address::random([0xff, 2, 2, 3, 4, 5]);
+
+        let mut peripheral_ops = TestOps::<80>::new(0xDEAD);
+        let mut central_ops = TestOps::<80>::new(0xBEEF);
+        // The central still has a stored bond, but encryption with it already failed
+        // on this connection, so bonded encryption is not available
+        central_ops.bond_information = Some(BondInformation {
+            security_level: SecurityLevel::Encrypted,
+            is_bonded: true,
+            ltk: LongTermKey(1),
+            identity: peripheral.into(),
+            #[cfg(feature = "legacy-pairing")]
+            ediv: 0,
+            #[cfg(feature = "legacy-pairing")]
+            rand: [0; 8],
+            #[cfg(feature = "legacy-pairing")]
+            encryption_key_len: 16,
+        });
+        central_ops.bond_rejected = true;
+
+        let _peripheral_pairing = Pairing::initiate_peripheral(
+            peripheral,
+            central,
+            &mut peripheral_ops,
+            IoCapabilities::NoInputNoOutput,
+            false,
+        )
+        .unwrap();
+        let mut central_pairing = Pairing::new_central(central, peripheral, IoCapabilities::NoInputNoOutput);
+
+        assert_eq!(peripheral_ops.sent_packets[0].command, Command::SecurityRequest);
+        let res = central_pairing.handle_l2cap_command(
+            peripheral_ops.sent_packets[0].command,
+            peripheral_ops.sent_packets[0].payload(),
+            &mut central_ops,
+        );
+
+        // Rejected with Pairing Not Supported (Vol 3, Part H, 2.4.6) and the app is told. No panic
+        // and no second encryption attempt with the rejected key
+        let expected = Error::Security(crate::security_manager::Reason::PairingNotSupported);
+        assert_eq!(res, Err(expected.clone()));
+        assert!(central_ops.sent_packets.is_empty());
+        assert!(central_ops.encryptions.is_empty());
+        assert!(matches!(
+            central_ops.connection_events.as_slice(),
+            [ConnectionEvent::PairingFailed(e)] if *e == expected
+        ));
+    }
+
+    #[test]
     fn oob_lesc_bilateral() {
         use crate::security_manager::crypto::Nonce;
 
@@ -1247,8 +1282,7 @@ mod tests {
 
         // Generate OOB data for each side from their persistent keypair
         let central_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(100).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(central_ops.public_key.x(), central_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1256,8 +1290,7 @@ mod tests {
             }
         };
         let peripheral_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(200).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(peripheral_ops.public_key.x(), peripheral_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1278,13 +1311,11 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
 
         // Exchange packets until both sides pause for OOB data
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1310,7 +1341,6 @@ mod tests {
                     peer: peripheral_oob.clone(),
                 },
                 &mut central_ops,
-                &mut rng,
             )
             .unwrap();
         // Peripheral gets: local=peripheral_oob, peer=central_oob
@@ -1321,7 +1351,6 @@ mod tests {
                     peer: central_oob,
                 },
                 &mut peripheral_ops,
-                &mut rng,
             )
             .unwrap();
 
@@ -1329,7 +1358,6 @@ mod tests {
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1341,10 +1369,10 @@ mod tests {
 
         // Simulate encryption success
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         // OOB is authenticated
@@ -1382,8 +1410,7 @@ mod tests {
 
         // Generate OOB data for central (the side that has it)
         let central_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(100).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(central_ops.public_key.x(), central_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1392,8 +1419,7 @@ mod tests {
         };
         // Peripheral generates local OOB but has no peer OOB data
         let peripheral_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(200).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(peripheral_ops.public_key.x(), peripheral_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1418,12 +1444,10 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1438,7 +1462,6 @@ mod tests {
                     peer: peripheral_oob,
                 },
                 &mut central_ops,
-                &mut rng,
             )
             .unwrap();
         // Peripheral has no peer OOB data — zeros for peer
@@ -1449,14 +1472,12 @@ mod tests {
                     peer: no_oob,
                 },
                 &mut peripheral_ops,
-                &mut rng,
             )
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1466,10 +1487,10 @@ mod tests {
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
 
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(central_ops.connection_events.iter().any(|e| matches!(
@@ -1504,8 +1525,7 @@ mod tests {
 
         // Peripheral generates local OOB data
         let peripheral_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(200).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(peripheral_ops.public_key.x(), peripheral_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1514,8 +1534,7 @@ mod tests {
         };
         // Central generates local OOB but has no peer OOB data
         let central_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(100).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(central_ops.public_key.x(), central_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1540,12 +1559,10 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1560,7 +1577,6 @@ mod tests {
                     peer: no_oob,
                 },
                 &mut central_ops,
-                &mut rng,
             )
             .unwrap();
         // Peripheral has central's OOB data (received out of band)
@@ -1571,14 +1587,12 @@ mod tests {
                     peer: central_oob,
                 },
                 &mut peripheral_ops,
-                &mut rng,
             )
             .unwrap();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1588,10 +1602,10 @@ mod tests {
         assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
 
         central_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops)
             .unwrap();
         peripheral_pairing
-            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops)
             .unwrap();
 
         assert!(central_ops.connection_events.iter().any(|e| matches!(
@@ -1624,8 +1638,7 @@ mod tests {
 
         // Generate valid central OOB
         let central_oob = {
-            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(100).into();
-            let r = Nonce::new(&mut rng);
+            let r = Nonce::new();
             let c = r.f4(central_ops.public_key.x(), central_ops.public_key.x(), 0);
             OobData {
                 random: r.0.to_le_bytes(),
@@ -1652,12 +1665,10 @@ mod tests {
 
         let mut num_central_data_sent = 0;
         let mut num_peripheral_data_sent = 0;
-        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
 
         transmit_packets(
             &mut peripheral_ops,
             &mut central_ops,
-            &mut rng,
             &mut peripheral_pairing,
             &mut central_pairing,
             &mut num_central_data_sent,
@@ -1671,7 +1682,6 @@ mod tests {
                 peer: peripheral_oob,
             },
             &mut central_ops,
-            &mut rng,
         );
 
         assert!(matches!(

@@ -16,6 +16,11 @@ use bt_hci::cmd::status::ReadRssi;
 use bt_hci::cmd::{AsyncCmd, SyncCmd};
 use bt_hci::param::{AddrKind, BdAddr, ConnHandle};
 use bt_hci::FromHciBytesError;
+// Register software crypto drivers for unit tests.
+#[cfg(test)]
+use embassy_crypto_rand as _;
+#[cfg(test)]
+use embassy_crypto_rustcrypto as _;
 use embassy_time::Duration;
 #[cfg(feature = "security")]
 use heapless::{Vec, VecView};
@@ -43,6 +48,7 @@ mod codec;
 mod command;
 pub mod config;
 mod connection_manager;
+pub mod diag;
 mod cursor;
 #[cfg(feature = "iso")]
 pub mod iso;
@@ -492,7 +498,6 @@ pub trait SecurityCmds:
     + ControllerCmdSync<LeSetAddrResolutionEnable>
     + ControllerCmdSync<LeSetResolvablePrivateAddrTimeout>
     + ControllerCmdSync<LeSetPrivacyMode>
-    + ControllerCmdSync<LeRand>
 {
 }
 
@@ -507,8 +512,7 @@ impl<
             + ControllerCmdSync<LeClearResolvingList>
             + ControllerCmdSync<LeSetAddrResolutionEnable>
             + ControllerCmdSync<LeSetResolvablePrivateAddrTimeout>
-            + ControllerCmdSync<LeSetPrivacyMode>
-            + ControllerCmdSync<LeRand>,
+            + ControllerCmdSync<LeSetPrivacyMode>,
     > SecurityCmds for C
 {
 }
@@ -569,7 +573,7 @@ pub trait Controller:
     bt_hci::controller::Controller
     + embedded_io::ErrorType<Error: crate::fmt::Format>
     + ControllerCmdSync<LeReadBufferSize>
-    + ControllerCmdSync<Disconnect>
+    + ControllerCmdAsync<Disconnect>
     + ControllerCmdSync<SetEventMask>
     + ControllerCmdSync<SetEventMaskPage2>
     + ControllerCmdSync<LeSetEventMask>
@@ -606,7 +610,7 @@ impl<
         C: bt_hci::controller::Controller
             + embedded_io::ErrorType<Error: crate::fmt::Format>
             + ControllerCmdSync<LeReadBufferSize>
-            + ControllerCmdSync<Disconnect>
+            + ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -642,7 +646,11 @@ impl<
 
 /// A Packet is a byte buffer for packet data.
 /// Similar to a `Vec<u8>` it has a length and a capacity.
-pub trait Packet: Sized + AsRef<[u8]> + AsMut<[u8]> {}
+pub trait Packet: Sized + AsRef<[u8]> + AsMut<[u8]> {
+    /// Mark this packet as holding inbound ACL data, so its pool can count it
+    /// (see [`PacketPool::rx_alive`]). No-op for pools that do not count.
+    fn mark_rx(&mut self) {}
+}
 
 /// A Packet Pool that can allocate packets of the desired size.
 ///
@@ -665,6 +673,18 @@ pub trait PacketPool: 'static {
 
     /// Capacity of this pool in the number of packets.
     fn capacity() -> usize;
+
+    /// Number of packets marked with [`Packet::mark_rx`] that are still alive.
+    ///
+    /// `None` (the default) means the pool does not count them, which keeps
+    /// controller-to-host flow control off: the host could not tell when an
+    /// inbound buffer is free again.
+    fn rx_alive() -> Option<usize> {
+        None
+    }
+
+    /// Wake `waker` when an inbound packet is freed.
+    fn register_rx_waker(_waker: &core::task::Waker) {}
 }
 
 /// HostResources holds the resources used by the host.
@@ -712,6 +732,7 @@ impl<P: PacketPool, const CONNS: usize, const CHANNELS: usize, const ADV_SETS: u
 
 /// Create a new instance of the BLE host using the provided controller implementation and
 /// the resource configuration
+#[inline(never)]
 pub fn new<
     'resources,
     C: Controller,
@@ -1153,4 +1174,99 @@ pub(crate) fn bt_hci_ext_duration<const US: u16>(d: Duration) -> bt_hci::param::
 #[doc(hidden)]
 pub mod __export {
     pub use embassy_sync;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    extern crate std;
+
+    use core::cell::Cell;
+
+    use super::*;
+
+    std::thread_local! {
+        // Per test thread, so tests running in parallel do not see each other's packets.
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Packets of [`CountingPool`] currently alive on this thread.
+    pub(crate) fn live_packets() -> usize {
+        LIVE.with(Cell::get)
+    }
+
+    pub(crate) struct CountedPacket([u8; 64]);
+
+    impl AsRef<[u8]> for CountedPacket {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[u8]> for CountedPacket {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    impl Packet for CountedPacket {}
+
+    impl Drop for CountedPacket {
+        fn drop(&mut self) {
+            LIVE.with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    /// Unbounded pool that counts its live packets, to detect packets lost in storage.
+    pub(crate) struct CountingPool;
+
+    impl PacketPool for CountingPool {
+        type Packet = CountedPacket;
+        const MTU: usize = 64;
+
+        fn allocate() -> Option<CountedPacket> {
+            LIVE.with(|n| n.set(n.get() + 1));
+            Some(CountedPacket([0; 64]))
+        }
+
+        fn capacity() -> usize {
+            usize::MAX
+        }
+    }
+
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn dropping_stack_returns_connection_packets() {
+        use bt_hci::param::LeConnRole;
+
+        use crate::connection::ConnParams;
+        use crate::connection_manager::ConnectionManager;
+        use crate::mock_controller::MockController;
+        use crate::pdu::Pdu;
+
+        fn queue_packet(conns: &ConnectionManager<'_, CountingPool>) {
+            assert!(conns.poll_accept(LeConnRole::Peripheral, &[], None).is_pending());
+            unwrap!(conns.connect(
+                ConnHandle::new(0),
+                Address::new(AddrKind::RANDOM, BdAddr::new([1, 2, 3, 4, 5, 6])),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            ));
+            unwrap!(conns.post_gatt(ConnHandle::new(0), Pdu::new(unwrap!(CountingPool::allocate()), 0)));
+            assert_eq!(live_packets(), 1);
+        }
+
+        let mut res = HostResources::<CountingPool, 1, 1>::new();
+
+        // Builder dropped without `build()`.
+        let builder = crate::new(MockController::new(), &mut res);
+        queue_packet(&builder.host_state.as_ref().unwrap().connections);
+        drop(builder);
+        assert_eq!(live_packets(), 0);
+
+        // Built stack dropped, on rebuilt resources.
+        let stack = crate::new(MockController::new(), &mut res).build();
+        queue_packet(&stack.host_state.connections);
+        drop(stack);
+        assert_eq!(live_packets(), 0);
+    }
 }

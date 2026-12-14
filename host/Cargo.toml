@@ -22,9 +22,8 @@ features = ["defmt", "peripheral", "central", "gatt", "scan", "derive", "securit
 targets = ["thumbv7em-none-eabi"]
 
 [dependencies]
-aes = { version = "0.8.2", optional = true }
-bt-hci = { version = "0.10", features = ["uuid"] }
-cmac = { version = "0.7.2", optional = true }
+bt-hci = { version = "0.11", features = ["uuid"] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "9d11761658f14ae1a727c8536dc5b21fb45493af", optional = true }
 embedded-io = { version = "0.7" }
 embassy-sync = "0.8"
 embassy-time = "0.5.1"
@@ -32,11 +31,6 @@ embassy-futures = "0.1"
 futures = { version = "0.3", default-features = false }
 heapless = "0.9"
 trouble-host-macros = { path = "../host-macros", version = "0.6.0", optional = true }
-p256 = { version = "0.13.2", default-features = false, features = ["ecdh","arithmetic"], optional = true }
-p256-cortex-m4 = { version = "0.1.0-alpha.6", default-features = false, optional = true }
-rand_core = { version = "0.6", optional = true }
-rand_chacha = { version = "0.3", default-features = false, optional = true }
-rand = { version="0.8", default-features = false, optional = true}
 serde = { version = "1.0.228", optional = true, default-features = false, features = ["derive"] }
 static_cell = "2.1.0"
 zerocopy = "0.8.21"
@@ -44,6 +38,20 @@ zerocopy = "0.8.21"
 # Logging
 log = { version = "0.4.16", optional = true }
 defmt = { version = "1.0.1", optional = true }
+
+# p256-cortex-m4: hand-optimized ARMv7E-M assembly P-256 (Emil Lenngren's
+# P256-Cortex-M4), registered as the `embassy-crypto` P-256 ECDH driver by the
+# `security-p256-cortex-m4` feature. On Cortex-M4/M33 its build.rs sets
+# `--cfg cortex_m4` and it uses the asm; elsewhere the `non-cortex-m4-fallback`
+# feature re-exports the generic `p256` crate with the SAME API, so host builds
+# exercise the same driver code. Declared per-target so the M4 build does NOT
+# pull the fallback's second `p256` copy into flash.
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+p256-cortex-m4 = { version = "0.1.0-alpha.6", default-features = false, optional = true }
+zeroize = { version = "1", default-features = false, optional = true }
+
+[target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
+p256-cortex-m4 = { version = "0.1.0-alpha.6", default-features = false, features = ["non-cortex-m4-fallback"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = [
@@ -57,14 +65,15 @@ bt-hci-serial = "0.1"
 tokio-serial = "5.4"
 env_logger = "0.11"
 critical-section = { version = "1", features = ["std"] }  # needed for CI builds
-rand = "0.8.5"
-rand_core = { version = "0.6", features = ["getrandom"]}
+rand = "0.10"
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "9d11761658f14ae1a727c8536dc5b21fb45493af", features = ["embassy-crypto-aes128-ecb", "embassy-crypto-aes128-cmac", "embassy-crypto-p256-ecdh"] }
+embassy-crypto-rand = { git = "https://github.com/embassy-rs/embassy", rev = "9d11761658f14ae1a727c8536dc5b21fb45493af" }
 heapless = "0.9"
 embassy-executor = { version = "0.10", features = ["platform-std", "executor-thread"]}
 embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
 
 [features]
-defmt = ["dep:defmt", "embassy-time/defmt", "bt-hci/defmt"]
+defmt = ["dep:defmt", "embassy-time/defmt", "bt-hci/defmt", "embassy-crypto?/defmt"]
 log = ["dep:log"]
 
 # Enable peripheral role
@@ -80,6 +89,8 @@ scan = ["central"]
 # advertising HCI commands (e.g. the SoftDevice Controller peripheral-only
 # binary) can link.
 extended-advertising = []
+# Track per-connection advertising addresses for pairing and address queries.
+per-connection-address = ["extended-advertising"]
 # Enable macros
 derive = ["trouble-host-macros"]
 # Enable controller-to-host flow control
@@ -88,9 +99,14 @@ controller-host-flow-control = []
 connection-metrics = []
 # Enable additional channel metrics
 channel-metrics = []
-security = [ "dep:p256", "dep:aes", "dep:cmac", "dep:rand_core", "dep:rand_chacha", "dep:rand" ]
-# Use the assembly-optimized P-256 implementation for LESC pairing (ARM Cortex-M4 targets only).
-security-p256-cortex-m4 = [ "security", "dep:p256-cortex-m4" ]
+security = ["dep:embassy-crypto"]
+# Register `p256-cortex-m4` (assembly, ~30x faster on Cortex-M4/M33) as the
+# global `embassy-crypto` P-256 ECDH driver used for LESC pairing. The
+# application must then NOT register another P-256 ECDH driver (e.g. drop
+# `embassy-crypto-rustcrypto`'s `embassy-crypto-p256-ecdh` feature) or linking
+# fails with duplicate `_embassy_crypto_p256_ecdh_*` symbols. AES and RNG
+# drivers are still the application's to provide.
+security-p256-cortex-m4 = ["security", "dep:p256-cortex-m4", "dep:zeroize"]
 # Enable LE Legacy Pairing (BLE 4.0/4.1 fallback when peer doesn't support Secure Connections)
 legacy-pairing = ["security"]
 # Enable Isochronous endpoint support
