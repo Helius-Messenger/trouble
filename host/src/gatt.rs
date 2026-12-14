@@ -2713,4 +2713,45 @@ mod tests {
         assert_eq!(att[4], 0x07); // Invalid Offset
         core::mem::forget(reply);
     }
+
+    /// Review G2-I6: with queued writes compiled out, a Prepare Write and an
+    /// Execute Write are answered with Request Not Supported (handle 0), never
+    /// dropped, so a client's long write fails at once instead of timing out.
+    #[cfg(not(feature = "att-queued-writes"))]
+    #[test]
+    fn test_queued_writes_unsupported_answered() {
+        let mut table: AttributeTable<'_, NoopRawMutex, 8> = AttributeTable::new();
+        let handle = table
+            .add_service(Service::new(Uuid::new_short(0x1234)))
+            .add_characteristic_ro::<[u8; 2], _>(Uuid::new_short(0x5678), &[1, 2])
+            .build()
+            .handle;
+        let server = AttributeServer::<_, DefaultPacketPool, 8, 3>::new(table);
+
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        let [h0, h1] = handle.to_le_bytes();
+        // Prepare Write (handle, offset 0, 2 bytes), then Execute Write (flags = execute).
+        for req in [&[att::ATT_PREPARE_WRITE_REQ, h0, h1, 0, 0, 9, 9][..], &[att::ATT_EXECUTE_WRITE_REQ, 1]] {
+            let mut packet = DefaultPacketPool::allocate().unwrap();
+            packet.as_mut()[..req.len()].copy_from_slice(req);
+            let pdu = Pdu::new(packet, req.len());
+            let GattEvent::Other(other) = GattEvent::new(GattData::new(pdu, conn.clone()), &server) else {
+                panic!("expected an other event");
+            };
+            let reply = other.accept().unwrap();
+            let att = reply.att_payload().unwrap();
+            assert_eq!(&att[..5], &[att::ATT_ERROR_RSP, req[0], 0, 0, 0x06]);
+            core::mem::forget(reply);
+        }
+    }
 }
