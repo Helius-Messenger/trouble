@@ -2019,7 +2019,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
 
         let ret = LeReadBufferSize::new().exec(host.controller).await?;
         info!(
-            "[host] setting txq to {}, fragmenting at {}",
+            "[host] controller ACL buffers {}, fragmenting at {}",
             ret.total_num_le_acl_data_packets as usize, ret.le_acl_data_packet_length as usize
         );
         crate::diag::emit(
@@ -2027,9 +2027,11 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             ret.le_acl_data_packet_length,
             ret.total_num_le_acl_data_packets as u32,
         );
-        host.state
+        // Each link gets its share of the controller's (shared) buffer count.
+        let acl_share = host
+            .state
             .connections
-            .set_link_credits(ret.total_num_le_acl_data_packets as usize);
+            .share_link_credits(ret.total_num_le_acl_data_packets as usize);
         host.state
             .connections
             .set_acl_len(ret.le_acl_data_packet_length as usize);
@@ -2089,7 +2091,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // reach the controller during the sync.
         let initial_state = InitialState {
             acl_max: ret.le_acl_data_packet_length as usize,
-            acl_total: ret.total_num_le_acl_data_packets as usize,
+            acl_total: acl_share,
         };
 
         let device_address = ReadBdAddr::new().exec(host.controller).await?;

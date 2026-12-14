@@ -1045,6 +1045,22 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
+    /// Give every link an equal share of the controller's LE ACL buffers and
+    /// return it. HCI's Total_Num_LE_ACL_Data_Packets is ONE pool for all
+    /// connections (the ESP controller's is shared); with the whole count per
+    /// link, N links could put N times the pool in flight. A share per link
+    /// (not one global pool) also keeps a link that stops completing packets
+    /// from holding the other links' credits.
+    // ponytail: the share is fixed even with one link up (nRF SDC buffers are
+    // really per link, so a lone T-Echo link runs at half its buffers); a
+    // global pool with a per-link cap if single-link throughput ever matters.
+    // With fewer buffers than slots each link still gets 1 (can over-commit).
+    pub(crate) fn share_link_credits(&self, total: usize) -> usize {
+        let share = (total / self.connections.borrow().len().max(1)).max(1);
+        self.set_link_credits(share);
+        share
+    }
+
     pub(crate) fn set_acl_len(&self, len: usize) {
         self.state.borrow_mut().acl_len = len;
     }
@@ -2410,6 +2426,25 @@ pub(crate) mod tests {
         unwrap!(mgr.try_outbound(b, pdu(4)));
         unwrap!(mgr.disconnected(b, Status::UNSPECIFIED));
         assert!(poll_once(mgr.outbound()).is_pending());
+    }
+
+    #[test]
+    fn controller_acl_buffers_are_shared_across_links() {
+        // setup() has 3 connection slots.
+        let mgr = setup();
+        assert_eq!(mgr.share_link_credits(12), 4);
+        let a = ConnHandle::new(1);
+        unwrap!(mgr.connect(
+            a,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        assert!(mgr.has_link_credits(a, 4));
+        assert!(!mgr.has_link_credits(a, 5));
+        // Fewer buffers than slots: every link still gets one.
+        assert_eq!(mgr.share_link_credits(2), 1);
+        assert!(mgr.has_link_credits(a, 1) && !mgr.has_link_credits(a, 2));
     }
 
     #[test]
